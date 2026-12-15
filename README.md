@@ -36,7 +36,7 @@ This integration was built against a UK-market Deepal S07 and a Portugal-market 
 - Flash lights and horn buttons on the S07. These stay on the S07 REST path. The S05 seek-car request values are not implemented.
 - Driver and front passenger seat heating and ventilation levels. On the S05 each level, including off, is one MQTT command with a 15-minute run time.
 - Steering wheel heating switch. On the S05 the command sends 2 for on and 1 for off.
-- Front windscreen defrost switch (REST signed command; not yet live-validated on every model).
+- Front windscreen defrost switch on REST vehicles whose `function-config` lists a defrost feature (not created when the cloud rejects the command, as on some S07s).
 - S07 charge limit and charging schedule controls. The S05 does not expose these.
 - S05 plug-in hybrid fuel level, fuel volume, and fuel range. Those sensors appear only when the car reports fuel, so battery-electric cars do not get empty fuel entities.
 - A tyre-pressure warning for each wheel.

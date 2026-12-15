@@ -29,9 +29,14 @@ share the same pattern:
 Serial families observed: `"1"` comfort/locks, `"2"` charge plans/limit,
 `"5"` battery heating plans (Mazda).
 
+Some read endpoints accept `vehicleId` alone; others need `carId` as well (or
+instead). Live AU S07 probes: five paths failed with `vehicleId` alone until
+`carId` was also sent (`condition` v2 then worked; `charge/plans`,
+`car/detail`, `car/get-vehicle-model`, and `car/setting` still failed).
+
 ---
 
-## Front defrost (implemented)
+## Front defrost (implemented, capability-gated)
 
 | Field | Value |
 | --- | --- |
@@ -40,19 +45,31 @@ Serial families observed: `"1"` comfort/locks, `"2"` charge plans/limit,
 | Method | `POST` |
 | Payload | `{"command": "defrost", "enabled": true\|false}` plus signed `vehicleId` / `seriralNo` / optional `rcToken` / `sign` |
 | Response | `{ "commandId": "<id>" }` under `data` (envelope `success`/`code`/`msg`) |
-| Sources | Sunek0/ha-deepal-alternative (`INTL_CONTROL_DEFROST`, `control_defrost`); fano0001/home-assistant-mazda-6e (`async_set_defrost`); ghostsailorgit/mazda6e_homeassistant (`set_defrost`) |
-| Confidence | **High** for path and payload shape (recovered in multiple forks; Mazda uses the same body). **Medium** for S07 live effect: Deepal alternative marked it “recovered; the car did not act on it” on their probe car. |
-| This integration | `DeepalClient.control_defrost` + `switch.defrost_control` (optimistic `is_done` on `hvac.defrostStatus`, then poll/refresh). REST for MQTT vehicles too (same pattern as flash/horn). |
+| Sources | Sunek0/ha-deepal-alternative; Mazda 6e clients; BeauGiles/ha-deepal-cloud live AU S07 probes |
+| Confidence | **High** for path and payload shape. **Live AU S07:** cloud returns `HW_1_1_01_001` when the car’s `function-config` `confList` has **no** defrost entry (that car also has no defrost control in the official app). Physical defrost effect still unconfirmed on a car that *does* advertise the feature. |
+| This integration | `DeepalClient.control_defrost` + `switch.defrost_control`. REST only. Created only when `get_function_config` returns a `confList` code containing `"defrost"` (case-insensitive; names vary, e.g. `FrontDefrostSW`, `#frontDefrost`). |
 
-Telemetry already exposes `hvac.defrostStatus` (S07 REST) / `frontDefrostStatus` (S05 MQTT → normalized `defrostStatus`).
+Telemetry already exposes `hvac.defrostStatus` (S07 REST) / `frontDefrostStatus` (S05 MQTT → normalized). Condition v2 on AU S07 also reports `frontDefrostStatus` / `frontDefrosterSwitch` and `AC_RearDefrosterSwitch` (rear heat; no control path confirmed).
+
+### Feature list used for gating
+
+| Field | Value |
+| --- | --- |
+| Path | `/intl-app-gw/intl-app-user/api/vehicle/function-config` |
+| Method | `POST` |
+| Payload | `{"vehicleId": "<id>"}` (sufficient on AU S07) |
+| Response | `confList`: string feature codes |
+| `.../function-config/v2` | **404** on AU S07 |
+| Confidence | **High** (live AU S07) |
+| This integration | `DeepalClient.get_function_config` |
 
 ---
 
 ## Cabin climate schedule / programmed AC (documented only)
 
-MyChangan app V2.0 (iOS, mid-Dec 2026) and car update 2.6.0 advertise remote
-air-conditioning scheduling. No clear, live-validated “air condition plan”
-CRUD API was found for the international Deepal gateway. Closest leads:
+MyChangan app V2.0 and car update 2.6.0 advertise remote air-conditioning
+scheduling. No CRUD write path for a dedicated “air condition plan” has been
+live-confirmed on intl Deepal. Closest leads:
 
 ### Condition criteria: `airConditionPlan`
 
@@ -61,29 +78,24 @@ CRUD API was found for the international Deepal gateway. Closest leads:
 | Path | Deepal: `/intl-app-gw/intl-app-car-condition/api/vehicle/condition` |
 | | Mazda EU: `/cma-app-car-condition/api/vehicle/condition/v2` |
 | Method | `POST` |
-| Payload | Body includes typo’d `vechileCriteria` map. Mazda integrations explicitly set `"airConditionPlan": "0"` (and `"departurePlan": "0"`) so those sections are **not** returned. Setting `"1"` should request the section. |
-| Response | Unknown when enabled. Expected to add an AC-plan block under condition `data` (shape not captured). |
-| Sources | fano0001/home-assistant-mazda-6e `STATUS` criteria; ghostsailorgit/mazda6e_homeassistant `STATUS_CRITERIA` |
-| Confidence | **High** that the flag exists. **Low** for response schema and whether S07 2.6.0 fills it. |
-| This integration | Still requests only seat/door/hvac/charge/lamp/window/tire/vehicleStatus. **Not implemented.** |
+| Payload | Typo’d `vechileCriteria` map. Mazda clients set `"airConditionPlan": "0"` (and `"departurePlan": "0"`). Setting `"1"` should request the section. |
+| Response | Unknown when enabled. |
+| Confidence | **High** flag exists / **Low** schema on S07 2.6.0 |
+| This integration | Still omits those criteria. **Not implemented.** |
 
-### Departure / travel plans (possible preconditioning schedule)
+### Departure / travel plans (likely cabin pre-conditioning schedule)
 
-Recovered from MyChangan 1.12.0-era DEX constants in Sunek0/ha-deepal-alternative.
-These look like weekday departure schedules (`COMMAND_TRAVELPLAN_*`), which may
-overlap cabin preconditioning, but that link is **not confirmed** against app
-V2.0 “programmed cabin heating/cooling”.
-
-| Path | Command | Payload (app fields) | Confidence |
+| Path | Notes | Live AU S07 | Confidence |
 | --- | --- | --- | --- |
-| `/intl-app-gw/intl-app-car-control/api/departure-plans/add-plan` | `COMMAND_TRAVELPLAN_ADD` | `isValid`, `planType`, `startTime`, `type`, `weeks` | Medium (recovered, not live-validated) |
-| `.../departure-plans/modify-plan` | `COMMAND_TRAVELPLAN_MODIFY_PLAN` | `planId`, `isValid`, `planType`, `startTime`, `type`, `weeks` | Medium |
-| `.../departure-plans/delete` | `COMMAND_TRAVELPLAN_DELETE` | `planId` | Medium |
-| `.../departure-plans/validity` | `COMMAND_TRAVELPLAN_MODIFY_VALIDITY` | `planId`, `enabled` | Medium |
-| `.../departure-plans/enabled` | `COMMAND_TRAVELPLAN_STARTSTOPPINGPLANNOW` | `planId`, `enabled` | Medium |
+| `.../departure-plans/plan-list` | List; body `{"vehicleId"}` | ✅ empty when no plan set | **High** (read works) |
+| `.../v2/departure-plans/plan-list` | App 2.0 variant | ⚠️ `COMMON_1_1_01_005` | Medium path / unused on that car |
+| `.../departure-plans/add-plan` | `COMMAND_TRAVELPLAN_ADD`: `isValid`, `planType`, `startTime`, `type`, `weeks` | not write-tested | Medium (recovered) |
+| `.../departure-plans/modify-plan` | `COMMAND_TRAVELPLAN_MODIFY_PLAN` + `planId` | not write-tested | Medium |
+| `.../departure-plans/delete` | `COMMAND_TRAVELPLAN_DELETE` | not write-tested | Medium |
+| `.../departure-plans/validity` | `COMMAND_TRAVELPLAN_MODIFY_VALIDITY` | not write-tested | Medium |
+| `.../departure-plans/enabled` | `COMMAND_TRAVELPLAN_STARTSTOPPINGPLANNOW` | not write-tested | Medium |
 
-No `departure-plans/query/list` (or similar) was found. Plans may only appear when
-`departurePlan: "1"` is set on the condition request. **Not implemented** here.
+Sources: Sunek0/ha-deepal-alternative (write constants); BeauGiles/ha-deepal-cloud (live `plan-list`). **Not implemented** as HA entities/services here.
 
 ### Climate run time
 
@@ -91,95 +103,85 @@ Already used by this integration on S07 REST AC:
 
 - Path: `/intl-app-gw/intl-app-car-control/api/control/air-conditioner`
 - Payload includes `runTime` (minutes; default **30** on S07 REST, **15** on S05 MQTT / Mazda).
-- Confidence: **High** (live in this integration).
+- Confidence: **High**.
 
-No separate “set default climate run time” endpoint was found.
+---
+
+## Condition v2 (documented only)
+
+| Field | Value |
+| --- | --- |
+| Path | `/intl-app-gw/intl-app-car-condition/api/vehicle/condition/v2` (app/`getCarConditionByCarId` family) |
+| Method | `POST` |
+| Payload | Needs `carId` as well as `vehicleId` on AU S07 (vehicleId alone failed) |
+| Response | ~342 `car_condition` attributes plus `THU_Service` / `BDC_Service` / `BMS_Service`; encodings match live MQTT more than classic REST poll |
+| Live AU S07 | ✅ |
+| Confidence | **High** for read usefulness; mapping work still needed |
+| This integration | Still uses classic `condition` (v1). **Not implemented.** |
 
 ---
 
 ## Battery preheating plans (Mazda / CMA; documented only)
 
-Mazda 6e / CX-6e apps on the same Changan cloud family expose heating-plan APIs.
-International Deepal (`intl-app-car-control`) listings in the Deepal alternative
-**do not** include these paths; treat Deepal availability as unconfirmed.
-
 | Path (Mazda) | Method | Payload | Notes | Confidence |
 | --- | --- | --- | --- | --- |
-| `/cma-app-car-control/api/heating-plans/query/list` | POST | `{"vehicleId": "<id>"}` | Returns plan list; battery preheat is `planType == 0` | High (Mazda, live on CX-6e in ghostsailor notes) |
-| `.../heating-plans/add-plan` | POST signed | `command=COMMAND_HEATING_PLANS_ADD`, `endData` (`YYYYmmddHHMMSS`), `planType` | serial type `5` | High |
-| `.../heating-plans/update-plan` | POST signed | `command=COMMAND_HEATING_PLANS_UPDATE`, `endData`, `planId`, `planType` | serial type `5` | High |
-| `.../heating-plans/plan-availability` | POST signed | `command=COMMAND_HEATING_PLANS_AVAILABILITY`, `enabled`, `planId` | Disable with `enabled: false` | High |
-| `.../heating-plans/remove` (or delete) | — | Mentioned in research briefs | Not present in the Mazda clients inspected; confirm before use | Low |
+| `/cma-app-car-control/api/heating-plans/query/list` | POST | `{"vehicleId"}` | `planType == 0` = battery preheat | High (Mazda) |
+| `.../heating-plans/add-plan` | POST signed | `COMMAND_HEATING_PLANS_ADD`, `endData`, `planType` | serial `5` | High |
+| `.../heating-plans/update-plan` | POST signed | `COMMAND_HEATING_PLANS_UPDATE`, … | serial `5` | High |
+| `.../heating-plans/plan-availability` | POST signed | `COMMAND_HEATING_PLANS_AVAILABILITY`, `enabled`, `planId` | | High |
 
-Likely Deepal twin (unverified): replace `cma-app-car-control` with
-`intl-app-gw/intl-app-car-control`. **Not implemented.**
+Intl Deepal twin under `intl-app-car-control` is **unverified**. **Not implemented.**
 
 ---
 
 ## Extra charge-plan endpoints (documented only)
 
-This integration already uses `.../charge/modify-plan` and reads
-`charge.chargePlanList` from condition. Additional recovered endpoints:
-
-| Path | Command | Payload | Confidence |
+| Path | Live AU S07 | Notes | Confidence |
 | --- | --- | --- | --- |
-| `/intl-app-gw/intl-app-car-control/api/charge/add-plan` | `add_charge_plan` | `startTime`, `endTime` (omit for “charge to full”), `endSwitch`, `planType`, `timeFormat`, `timeZone` | Medium–High (S05 PHEV full-charge add verified in Deepal alternative) |
-| `.../charge/delete-plan` | `delete_charge_plan` | `planId` | Medium |
-| `.../charge/validity` | `COMMAND_VALID_CHARGE_PLAN` | `planId`, `enabled` | Medium |
-
-Serial type `2`. **Not implemented** beyond existing modify-plan schedule switch.
+| `.../charge/modify-plan` | used by this integration | | High |
+| `.../charge/add-plan` | — | recovered; S05 PHEV full-charge add verified elsewhere | Medium–High |
+| `.../charge/delete-plan` | — | recovered | Medium |
+| `.../charge/validity` | — | recovered | Medium |
+| `.../charge/plans` | ⚠️ `COMMON_1_1_01_001` | list probe | Medium path / rejected on that car |
 
 ---
 
-## Other recovered control endpoints (documented only)
+## Other live AU S07 probes (BeauGiles/ha-deepal-cloud)
 
-| Path | Command / notes | Confidence |
+| Path / probe | Result | Confidence |
 | --- | --- | --- |
-| `/intl-app-gw/intl-app-car-control/api/control/fota-plan` | `COMMAND_APPOINT_UPGRADE`, `appointment`, `timestamp` | Medium (recovered) |
-| `/intl-app-gw/intl-app-user/api/vehicle/function-config` | `{"vehicleId"}` → `confList` of capability codes (e.g. `#frontDefrost`) | High |
-| `/intl-app-gw/intl-app-user/api/car/get-vehicle-model` | Per-vehicle model pack | Medium |
-| CA `/user-apigw/vot-connect-conf-center/api/device/appGetCarConfFunc` | Function tree; Asia Mazda maps `#frontDefrost` → `ACFrontDefrosterSW` | High for Mazda Asia |
+| `ota/check-latest-version` | ✅ installed version | High |
+| OTA vota firmware (by VIN) | ✅ | High |
+| `shares/vehicle-permissions` | ✅ empty when unshared | High |
+| `car/detail`, `car/get-vehicle-model`, `car/setting` | ⚠️ `COMMON_1_1_01_005` | High (fail) |
+| `user/personalization/app-func-config` | ⚠️ `COMMON_1_1_01_005` | Medium |
+| cloud `profile_v4` | ✅ field names (sometimes busy) | Medium |
+| Mirror heat REST | none found | Low |
+| Rear defrost control | telemetry `AC_RearDefrosterSwitch` only | Low |
 
-### Mirror / rear-screen heating
-
-No dedicated REST paths named for mirror heat or rear-window heat were found in
-the Deepal alternative endpoint list or the Mazda clients inspected. If the car
-exposes them, they may be MQTT-only service codes inside the function tree.
-Confidence: **Low** (absence of evidence).
+Full probe tables: [BeauGiles diagnostics.md](https://github.com/BeauGiles/ha-deepal-cloud/blob/main/docs/diagnostics.md).
 
 ---
 
 ## MyChangan Android APK note
 
-Public APK mirrors (APKPure / APKCombo) still served **1.12.0** for
-`com.changan.auto.deepal.euro` when this research was done. That build is
-heavily packed (`assets/alauncher.dat` / IJM); the stub `classes.dex` does not
-contain Retrofit path strings in cleartext. App Store **V2.0.0** was available
-for iOS; an Android V2.0 APK was not found on those mirrors.
-
-Endpoint recovery therefore relies on:
-
-- Sunek0/ha-deepal-alternative (DEX-era constants + live probes)
-- Mazda 6e integrations (same Changan cloud family, `cma-app-*` prefix)
-- This repo’s existing captured S07 REST commands
+Public APK mirrors still served **1.12.0** for `com.changan.auto.deepal.euro`
+during the original research; that build is heavily packed and does not expose
+Retrofit paths in cleartext. App Store **V2.0.0** was available for iOS.
+BeauGiles’ fork also probes endpoints recovered from the overseas 2.0 app build.
 
 ---
 
 ## What needs live testing on the car
 
-1. **Front defrost switch** on an S07 with remote commands enabled: on/off should
-   change `hvac.defrostStatus` and the physical windscreen defrost. Confirm
-   `control-result` codes and whether PIN/`rcToken` is ever required.
-2. **Condition criteria**: temporarily set `airConditionPlan` and `departurePlan`
-   to `"1"` in the condition body; capture the response shape after creating a
-   schedule in MyChangan V2.0 / car 2.6.0.
-3. **Departure-plan commands**: if a travel/AC schedule appears in the app,
-   mitm or log whether the app hits `departure-plans/*` or a new path not listed
-   above.
-4. **Heating-plans**: call `.../heating-plans/query/list` on the intl gateway; see
-   if S07 returns plans or a not-found / unsupported code.
-5. **S05 MQTT defrost**: REST defrost may be a no-op; check function-config for
-   `ACFrontDefrosterSW` / `#frontDefrost` and capture the VDP command if the app
-   uses MQTT.
-6. **Mirror / rear heat**: exercise those controls in the official app with API
-   logging and record any new paths.
+1. **Front defrost** on a vehicle whose `confList` contains a defrost code:
+   toggle the switch, confirm `hvac.defrostStatus` / physical effect, and
+   `control-result` codes. Cars without the feature should never get the entity.
+2. Create a cabin schedule in MyChangan V2.0 / car 2.6.0, then read
+   `departure-plans/plan-list` and retry condition with `airConditionPlan` /
+   `departurePlan` = `"1"`.
+3. Capture whether schedule writes use `departure-plans/*` or a newer path.
+4. Try intl `heating-plans/query/list` on S07.
+5. Capture mirror / rear-heat app traffic if those controls exist in the UI.
+6. Optionally map condition v2 fields (rear defrost, air direction/level) after
+   known-state captures.

@@ -22,14 +22,28 @@ from .entity import DeepalEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
-    entities: list[SwitchEntity] = [
-        DeepalSteeringWheelHeatSwitch(coordinator),
-        DeepalDefrostSwitch(coordinator),
-    ]
+    entities: list[SwitchEntity] = [DeepalSteeringWheelHeatSwitch(coordinator)]
+    # Front defrost is REST-only. Create it only when the car's feature list
+    # offers a defrost control: an Australian S07 without that entry rejects
+    # ``control/defrost`` with ``HW_1_1_01_001``.
+    if not coordinator.vehicle_uses_mqtt and await _async_offers_defrost(coordinator):
+        entities.append(DeepalDefrostSwitch(coordinator))
     if not coordinator.vehicle_uses_mqtt:
         entities.append(DeepalChargeScheduleSwitch(coordinator))
         _async_register_set_charge_window()
     async_add_entities(entities)
+
+
+async def _async_offers_defrost(coordinator: DeepalDataUpdateCoordinator) -> bool:
+    """Return whether ``function-config`` lists a defrost capability."""
+    try:
+        config = await coordinator.client.get_function_config(coordinator.vehicle_id)
+    except (DeepalApiError, AttributeError):
+        return False
+    features = config.get("confList") if isinstance(config, dict) else None
+    if not isinstance(features, list):
+        return False
+    return any("defrost" in str(feature).lower() for feature in features)
 
 
 def _async_register_set_charge_window() -> None:
@@ -175,10 +189,11 @@ class DeepalSteeringWheelHeatSwitch(DeepalEntity, SwitchEntity):
 
 
 class DeepalDefrostSwitch(DeepalEntity, SwitchEntity):
-    """Turn the front windscreen defrost on or off.
+    """Turn the front windscreen defrost on or off (REST / S07 only).
 
-    Uses the S07 REST signed command. MQTT vehicles (S05) keep the same REST
-    path as flash/horn; there is no separate VDP defrost builder yet.
+    Created only when ``function-config`` lists a defrost feature. Request shape
+    matches Sunek0/ha-deepal-alternative and Mazda CMA; live effect still needs
+    confirmation on a car that advertises the capability.
     """
 
     _attr_translation_key = "defrost_control"

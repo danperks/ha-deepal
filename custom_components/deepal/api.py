@@ -1258,6 +1258,19 @@ class DeepalClient:
         data = await self._post("/intl-app-gw/intl-app-user/api/car/vehicles")
         return data if isinstance(data, list) else []
 
+    async def get_function_config(self, vehicle_id: str) -> dict[str, Any]:
+        """Return the app's per-vehicle feature list (``confList``).
+
+        Live on an Australian S07: v1 accepts ``{"vehicleId"}``; ``/v2`` is a
+        404. Feature code names vary by car/region (for example
+        ``FrontDefrostSW`` or ``#frontDefrost``).
+        """
+        data = await self._post(
+            "/intl-app-gw/intl-app-user/api/vehicle/function-config",
+            {"vehicleId": vehicle_id},
+        )
+        return data if isinstance(data, dict) else {}
+
     async def condition(self, vehicle_id: str) -> dict[str, Any]:
         payload = {
             "vechileCriteria": {
