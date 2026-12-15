@@ -97,6 +97,11 @@ live-confirmed on intl Deepal. Closest leads:
 
 Sources: Sunek0/ha-deepal-alternative (write constants); BeauGiles/ha-deepal-cloud (live `plan-list`). **Not implemented** as HA entities/services here.
 
+Condition v2 also names reservation telemetry that may relate once a plan exists:
+`acReservationStatus`, `reservePlan`, `orderStartTime` / `orderEndTime`,
+`reservationBatteryHeatingStatus` (all unpopulated on the AU S07 snapshot with no
+plan set).
+
 ### Climate run time
 
 Already used by this integration on S07 REST AC:
@@ -114,10 +119,28 @@ Already used by this integration on S07 REST AC:
 | Path | `/intl-app-gw/intl-app-car-condition/api/vehicle/condition/v2` (app/`getCarConditionByCarId` family) |
 | Method | `POST` |
 | Payload | Needs `carId` as well as `vehicleId` on AU S07 (vehicleId alone failed) |
-| Response | ~342 `car_condition` attributes plus `THU_Service` / `BDC_Service` / `BMS_Service`; encodings match live MQTT more than classic REST poll |
+| Response | Hundreds of attributes across service blocks (`car_condition`, `AC_Service`, `THU_Service`, `BDC_Service`, `BMS_Service`, …); encodings match **live MQTT**, not classic REST poll |
 | Live AU S07 | ✅ |
-| Confidence | **High** for read usefulness; mapping work still needed |
+| Confidence | **High** for read usefulness; mapping still needs known-state captures |
 | This integration | Still uses classic `condition` (v1). **Not implemented.** |
+
+Placeholder / sentinel values observed on AU S07 (do not treat as real readings):
+
+| Field | Sentinel | Notes |
+| --- | --- | --- |
+| `environmentalTemp` | constant `155` | Not usable outside temperature |
+| `chargDeltMins` | `8191` | Same “no estimate” marker as REST |
+| `airConditioningSetTime` | `31` | Looks like a placeholder |
+| Door locks | `3` | “No reading” in MQTT-style encoding |
+
+Climate / schedule–related field names seen in the inventory (decode unconfirmed):
+
+- `frontDefrostStatus`, `frontDefrosterSwitch`, `AC_RearDefrosterSwitch`
+- `airConditioningSetTemperature`, `airConditioningSetTime`, `airConditioningHairDirection`, `airConditioningHairRatings`
+- `acReservationStatus` (空调预约状态), `reservePlan` (是否有预约计划), `chargeReservationStatus`, `constantTempCabinStatus`
+
+Full name inventory: [s07-condition-v2-fields.md](https://github.com/BeauGiles/ha-deepal-cloud/blob/main/docs/s07-condition-v2-fields.md).  
+Why values decode like MQTT: [mqtt-app-findings.md](https://github.com/BeauGiles/ha-deepal-cloud/blob/main/docs/mqtt-app-findings.md).
 
 ---
 
@@ -179,9 +202,11 @@ BeauGiles’ fork also probes endpoints recovered from the overseas 2.0 app buil
    `control-result` codes. Cars without the feature should never get the entity.
 2. Create a cabin schedule in MyChangan V2.0 / car 2.6.0, then read
    `departure-plans/plan-list` and retry condition with `airConditionPlan` /
-   `departurePlan` = `"1"`.
+   `departurePlan` = `"1"`. Check whether condition v2 then populates
+   `acReservationStatus` / `reservePlan` / `orderStartTime` / `orderEndTime`.
 3. Capture whether schedule writes use `departure-plans/*` or a newer path.
-4. Try intl `heating-plans/query/list` on S07.
+4. Try intl `heating-plans/query/list` on S07 (and watch
+   `reservationBatteryHeatingStatus` in condition v2).
 5. Capture mirror / rear-heat app traffic if those controls exist in the UI.
-6. Optionally map condition v2 fields (rear defrost, air direction/level) after
-   known-state captures.
+6. Map condition v2 climate fields (`AC_RearDefrosterSwitch`, air direction/level)
+   after known-state captures; keep the sentinel table above in mind.
