@@ -36,6 +36,7 @@ This integration was built against a UK-market Deepal S07 and a Portugal-market 
 - Flash lights and horn buttons on the S07. These stay on the S07 REST path. The S05 seek-car request values are not implemented.
 - Driver and front passenger seat heating and ventilation levels. On the S05 each level, including off, is one MQTT command with a 15-minute run time.
 - Steering wheel heating switch. On the S05 the command sends 2 for on and 1 for off.
+- Front windscreen defrost switch (REST signed command; not yet live-validated on every model).
 - S07 charge limit and charging schedule controls. The S05 does not expose these.
 - S05 plug-in hybrid fuel level, fuel volume, and fuel range. Those sensors appear only when the car reports fuel, so battery-electric cars do not get empty fuel entities.
 - A tyre-pressure warning for each wheel.
@@ -88,6 +89,12 @@ No control PIN is required. Home Assistant then exposes a device tracker with th
 - Belgium (`BE`, +32) is a European login region. Netherlands-delivered vehicles are often registered under Belgium (`BE`) rather than the Netherlands.
 - If an S05 login works but MQTT setup fails (`APIGW_-1_7_01_004 invalided token`, or the broker times out), telemetry uses the REST condition instead. MQTT is retried after 5 minutes, then 15, then every 30 minutes. A healthy live MQTT snapshot is used before that backoff is checked, and it clears the retry timer. The backoff applies only when the live session has no snapshot. An authentication error still refreshes the session and is not hidden by that fallback. A car that is simply offline stays unavailable until the next poll, including when that happens just after a token refresh.
 - Readings the car uses as placeholders (a non-finite number, a state of charge outside 0–100%, an 8191-minute charge estimate, or a -400 A wake current) are shown as unknown.
+
+## API research
+
+See [docs/api-endpoints.md](docs/api-endpoints.md) for recovered cloud endpoints
+that this integration does not call yet (climate/departure schedules, battery
+preheating plans, extra charge-plan routes, and notes on MyChangan V2.0).
 
 ## Development Status
 

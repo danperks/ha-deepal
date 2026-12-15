@@ -2057,6 +2057,15 @@ class DeepalClient:
             sign_omit_keys={"command", "rcToken"},
         )
 
+    async def control_defrost(self, *, vehicle_id: str, enabled: bool) -> str:
+        """Turn the front windscreen defrost on or off."""
+        return await self._signed_command(
+            path="/intl-app-gw/intl-app-car-control/api/control/defrost",
+            vehicle_id=vehicle_id,
+            payload={"command": "defrost", "enabled": enabled},
+            sign_omit_keys={"command", "rcToken"},
+        )
+
     async def control_condition_inquiry(self, *, vehicle_id: str) -> str:
         """Ask the vehicle/cloud to fetch fresh condition data."""
         return await self._signed_command(

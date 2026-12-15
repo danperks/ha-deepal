@@ -26,7 +26,7 @@ from custom_components.deepal.api import (
 from custom_components.deepal.button import DeepalFlashLightsButton, DeepalHonkHornButton
 from custom_components.deepal.climate import DeepalClimate
 from custom_components.deepal.number import DeepalSeatLevelNumber
-from custom_components.deepal.switch import DeepalSteeringWheelHeatSwitch
+from custom_components.deepal.switch import DeepalDefrostSwitch, DeepalSteeringWheelHeatSwitch
 
 _SECRET = "0123456789abcdef"
 _LOGIN_REQ = "$vdp/login-did/loginout/req"
@@ -483,6 +483,25 @@ class S05EntityRoutingTests(unittest.IsolatedAsyncioTestCase):
                     [
                         ("control_flashing_honking", {"vehicle_id": "car-1", "action_type": 1}),
                         ("control_flashing_honking", {"vehicle_id": "car-1", "action_type": 3}),
+                    ],
+                )
+
+    async def test_defrost_stays_on_rest_for_mqtt_vehicles(self) -> None:
+        for mqtt in (True, False):
+            with self.subTest(mqtt=mqtt):
+                coordinator = _Coordinator(
+                    mqtt=mqtt,
+                    condition={"hvac": {"defrostStatus": 0}},
+                )
+                coordinator.bind("control_defrost")
+                entity = DeepalDefrostSwitch(coordinator)
+                await entity.async_turn_on()
+                await entity.async_turn_off()
+                self.assertEqual(
+                    coordinator.client.calls,
+                    [
+                        ("control_defrost", {"vehicle_id": "car-1", "enabled": True}),
+                        ("control_defrost", {"vehicle_id": "car-1", "enabled": False}),
                     ],
                 )
 

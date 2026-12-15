@@ -24,7 +24,7 @@ from custom_components.deepal.api import DeepalClient, _s05_condition_from_param
 from custom_components.deepal.binary_sensor import _charge_cable_connected, _dc_charge_gun_connected, _is_charging
 from custom_components.deepal.config_flow import DeepalConfigFlow
 from custom_components.deepal.const import DOMAIN
-from custom_components.deepal.switch import DeepalChargeScheduleSwitch
+from custom_components.deepal.switch import DeepalChargeScheduleSwitch, DeepalDefrostSwitch
 
 _COMPONENT = _ROOT / "custom_components" / "deepal"
 
@@ -209,6 +209,23 @@ class ChargeScheduleApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["timeZone"], "GMT+00:00")
 
 
+class DefrostApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_defrost_signed_payload(self) -> None:
+        client = _client()
+        capture = _SignedCapture()
+        client._signed_command = capture  # type: ignore[method-assign]
+        command_id = await client.control_defrost(vehicle_id="car-1", enabled=True)
+        self.assertEqual(command_id, "cmd-1")
+        assert capture.kwargs is not None
+        self.assertEqual(capture.kwargs["path"], "/intl-app-gw/intl-app-car-control/api/control/defrost")
+        self.assertEqual(capture.kwargs["payload"], {"command": "defrost", "enabled": True})
+        self.assertEqual(capture.kwargs["sign_omit_keys"], {"command", "rcToken"})
+
+        await client.control_defrost(vehicle_id="car-1", enabled=False)
+        assert capture.kwargs is not None
+        self.assertEqual(capture.kwargs["payload"], {"command": "defrost", "enabled": False})
+
+
 class _Coordinator:
     def __init__(self, *, mqtt: bool, condition: dict | None = None) -> None:
         self.vehicle_id = "car-1"
@@ -219,6 +236,10 @@ class _Coordinator:
 
     async def control_charge_schedule(self, **kwargs):
         self.calls.append(kwargs)
+        return "cmd-1"
+
+    async def control_defrost(self, **kwargs):
+        self.calls.append(("defrost", kwargs))
         return "cmd-1"
 
     async def async_execute_command(self, send_command, **_kwargs) -> None:
@@ -236,6 +257,42 @@ class _Platform:
 
     def async_register_entity_service(self, name, schema, func, *args, **kwargs) -> None:
         self.registered.append((name, schema, func))
+
+
+class DefrostSwitchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_hvac_defrost_status_and_sends_command(self) -> None:
+        for raw, expected in ((None, None), (0, False), (1, True), (2, True), ("0", False), ("1", True)):
+            with self.subTest(raw=raw):
+                condition = {} if raw is None else {"hvac": {"defrostStatus": raw}}
+                entity = DeepalDefrostSwitch(_Coordinator(mqtt=False, condition=condition))
+                self.assertIs(entity.is_on, expected)
+
+        coordinator = _Coordinator(mqtt=False, condition={"hvac": {"defrostStatus": 0}})
+        entity = DeepalDefrostSwitch(coordinator)
+        await entity.async_turn_on()
+        await entity.async_turn_off()
+        self.assertEqual(
+            coordinator.calls,
+            [
+                ("defrost", {"vehicle_id": "car-1", "enabled": True}),
+                ("defrost", {"vehicle_id": "car-1", "enabled": False}),
+            ],
+        )
+
+    async def test_setup_adds_defrost_for_mqtt_and_rest(self) -> None:
+        for mqtt in (True, False):
+            with self.subTest(mqtt=mqtt):
+                added: list = []
+                entry = _Entry(_Coordinator(mqtt=mqtt))
+                with patch.object(switch_mod.entity_platform, "async_get_current_platform", side_effect=RuntimeError):
+                    await switch_mod.async_setup_entry(None, entry, added.append)  # type: ignore[arg-type]
+                keys = [entity._key for entity in added[0]]
+                self.assertIn("defrost_control", keys)
+                self.assertIn("steering_wheel_heating_control", keys)
+                if mqtt:
+                    self.assertNotIn("charge_schedule_control", keys)
+                else:
+                    self.assertIn("charge_schedule_control", keys)
 
 
 class SetChargeWindowTests(unittest.IsolatedAsyncioTestCase):
@@ -294,8 +351,14 @@ class SetChargeWindowTests(unittest.IsolatedAsyncioTestCase):
         finally:
             current_platform.reset(token)
 
-        self.assertEqual([type(entity).__name__ for entity in rest_added], ["DeepalSteeringWheelHeatSwitch", "DeepalChargeScheduleSwitch"])
-        self.assertEqual([type(entity).__name__ for entity in mqtt_added], ["DeepalSteeringWheelHeatSwitch"])
+        self.assertEqual(
+            [type(entity).__name__ for entity in rest_added],
+            ["DeepalSteeringWheelHeatSwitch", "DeepalDefrostSwitch", "DeepalChargeScheduleSwitch"],
+        )
+        self.assertEqual(
+            [type(entity).__name__ for entity in mqtt_added],
+            ["DeepalSteeringWheelHeatSwitch", "DeepalDefrostSwitch"],
+        )
         self.assertEqual([item[0] for item in platform.registered], ["set_charge_window"])
         self.assertEqual(platform.registered[0][2], "async_set_charge_window")
         self.assertEqual(
@@ -305,7 +368,7 @@ class SetChargeWindowTests(unittest.IsolatedAsyncioTestCase):
 
         added: list = []
         await switch_mod.async_setup_entry(None, _Entry(_Coordinator(mqtt=False)), added.extend)
-        self.assertEqual(len(added), 2)
+        self.assertEqual(len(added), 3)
 
 
 class LoginStartOverTests(unittest.IsolatedAsyncioTestCase):
