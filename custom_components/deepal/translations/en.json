@@ -90,7 +90,7 @@
           "scan_interval": "How often Home Assistant polls the cached cloud status. This is lightweight and does not wake or actively query the car.",
           "active_refresh_interval": "How often Home Assistant sends the signed refresh command that asks the cloud/car for newer vehicle data. Only used when remote commands are enabled.",
           "control_pin": "The same PIN used for remote controls in the official Deepal app. Required when remote commands are enabled.",
-          "enable_commands": "Allow Home Assistant to send signed commands such as refresh, lock, climate, charging, windows, boot, seat and steering wheel heating, lights, and horn.",
+          "enable_commands": "Allow Home Assistant to send signed commands such as refresh, lock, climate, defrost, charging, windows, boot, seat and steering wheel heating, lights, and horn.",
           "enable_api_logging": "Write redacted Deepal API requests and responses to the Home Assistant log for troubleshooting. Tokens, PINs, signatures, keys, and account identifiers are filtered, but vehicle data may still appear. Leave disabled unless debugging.",
           "enable_live_mqtt": "Keep one MQTT connection open for an S05 (protocol MQTT) and apply property updates as they arrive. Off by default. S07 and other non-MQTT vehicles ignore this. While the session is connected, Home Assistant does not open a second MQTT connection on each poll.",
           "reauthenticate": "Log in again to register a fresh command-signing key without removing the integration. Use this if remote commands fail while vehicle data still updates. Other changes in the same submission are ignored.",
@@ -235,7 +235,8 @@
     },
     "switch": {
       "charge_schedule_control": {"name": "Charge schedule"},
-      "steering_wheel_heating_control": {"name": "Steering wheel heating"}
+      "steering_wheel_heating_control": {"name": "Steering wheel heating"},
+      "defrost_control": {"name": "Front defrost"}
     },
     "time": {
       "charge_schedule_start_time": {"name": "Charge schedule start"},

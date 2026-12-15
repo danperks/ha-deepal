@@ -1258,6 +1258,19 @@ class DeepalClient:
         data = await self._post("/intl-app-gw/intl-app-user/api/car/vehicles")
         return data if isinstance(data, list) else []
 
+    async def get_function_config(self, vehicle_id: str) -> dict[str, Any]:
+        """Return the app's per-vehicle feature list (``confList``).
+
+        Live on an Australian S07: v1 accepts ``{"vehicleId"}``; ``/v2`` is a
+        404. Feature code names vary by car/region (for example
+        ``FrontDefrostSW`` or ``#frontDefrost``).
+        """
+        data = await self._post(
+            "/intl-app-gw/intl-app-user/api/vehicle/function-config",
+            {"vehicleId": vehicle_id},
+        )
+        return data if isinstance(data, dict) else {}
+
     async def condition(self, vehicle_id: str) -> dict[str, Any]:
         payload = {
             "vechileCriteria": {
@@ -2054,6 +2067,15 @@ class DeepalClient:
             path="/intl-app-gw/intl-app-car-control/api/control/steering-wheel/heat",
             vehicle_id=vehicle_id,
             payload={"command": "steering_wheel_heating", "open": open_value},
+            sign_omit_keys={"command", "rcToken"},
+        )
+
+    async def control_defrost(self, *, vehicle_id: str, enabled: bool) -> str:
+        """Turn the front windscreen defrost on or off."""
+        return await self._signed_command(
+            path="/intl-app-gw/intl-app-car-control/api/control/defrost",
+            vehicle_id=vehicle_id,
+            payload={"command": "defrost", "enabled": enabled},
             sign_omit_keys={"command", "rcToken"},
         )
 

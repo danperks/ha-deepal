@@ -23,10 +23,27 @@ from .entity import DeepalEntity
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
     entities: list[SwitchEntity] = [DeepalSteeringWheelHeatSwitch(coordinator)]
+    # Front defrost is REST-only. Create it only when the car's feature list
+    # offers a defrost control: an Australian S07 without that entry rejects
+    # ``control/defrost`` with ``HW_1_1_01_001``.
+    if not coordinator.vehicle_uses_mqtt and await _async_offers_defrost(coordinator):
+        entities.append(DeepalDefrostSwitch(coordinator))
     if not coordinator.vehicle_uses_mqtt:
         entities.append(DeepalChargeScheduleSwitch(coordinator))
         _async_register_set_charge_window()
     async_add_entities(entities)
+
+
+async def _async_offers_defrost(coordinator: DeepalDataUpdateCoordinator) -> bool:
+    """Return whether ``function-config`` lists a defrost capability."""
+    try:
+        config = await coordinator.client.get_function_config(coordinator.vehicle_id)
+    except (DeepalApiError, AttributeError):
+        return False
+    features = config.get("confList") if isinstance(config, dict) else None
+    if not isinstance(features, list):
+        return False
+    return any("defrost" in str(feature).lower() for feature in features)
 
 
 def _async_register_set_charge_window() -> None:
@@ -169,3 +186,49 @@ class DeepalSteeringWheelHeatSwitch(DeepalEntity, SwitchEntity):
             self.raise_command_reauth_required(err)
         except (DeepalApiError, DeepalCommandNotReady) as err:
             raise HomeAssistantError(f"Deepal steering wheel heating command failed: {err}") from err
+
+
+class DeepalDefrostSwitch(DeepalEntity, SwitchEntity):
+    """Turn the front windscreen defrost on or off (REST / S07 only).
+
+    Created only when ``function-config`` lists a defrost feature. Request shape
+    matches Sunek0/ha-deepal-alternative and Mazda CMA; live effect still needs
+    confirmation on a car that advertises the capability.
+    """
+
+    _attr_translation_key = "defrost_control"
+    _attr_name = "Front defrost"
+    _attr_icon = "mdi:car-defrost-front"
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator) -> None:
+        super().__init__(coordinator, "defrost_control")
+
+    @property
+    def is_on(self) -> bool | None:
+        value = (self.condition.get("hvac") or {}).get("defrostStatus")
+        if value is None:
+            return None
+        try:
+            return int(value) != 0
+        except (TypeError, ValueError):
+            return None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._async_control(enabled=True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._async_control(enabled=False)
+
+    async def _async_control(self, *, enabled: bool) -> None:
+        try:
+            await self.async_execute_command(
+                lambda: self.coordinator.client.control_defrost(
+                    vehicle_id=self.coordinator.vehicle_id,
+                    enabled=enabled,
+                ),
+                is_done=lambda: self.is_on is enabled,
+            )
+        except DeepalCommandAuthError as err:
+            self.raise_command_reauth_required(err)
+        except (DeepalApiError, DeepalCommandNotReady) as err:
+            raise HomeAssistantError(f"Deepal defrost command failed: {err}") from err
