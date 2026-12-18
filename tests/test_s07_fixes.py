@@ -502,7 +502,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         services = yaml.safe_load((_COMPONENT / "services.yaml").read_text())
         self.assertIn("authorize_qr", services)
         self.assertIn("set_charge_window", services)
-        self.assertEqual(json.loads((_COMPONENT / "manifest.json").read_text())["version"], "0.4.0")
+        self.assertEqual(json.loads((_COMPONENT / "manifest.json").read_text())["version"], "0.5.0")
 
 
 if __name__ == "__main__":
