@@ -18,7 +18,7 @@ from .entity import DeepalEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
-    if coordinator.vehicle_uses_mqtt:
+    if getattr(coordinator, "vehicle_uses_mqtt", False) or getattr(coordinator, "vehicle_uses_sda", False):
         return
     async_add_entities(
         [

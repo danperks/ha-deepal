@@ -32,6 +32,9 @@ from .const import (
     CONF_ENABLE_LIVE_MQTT,
     CONF_LANGUAGE,
     CONF_LOGIN_METHOD,
+    CONF_LONG_LIVE_SESSION,
+    CONF_LOW_TYRE_PRESSURE_KPA,
+    CONF_PARKED_REFRESH_MINUTES,
     CONF_PRIVATE_KEY,
     CONF_QR_AUTH_URL,
     CONF_RC_TOKEN,
@@ -43,33 +46,18 @@ from .const import (
     DEFAULT_ACTIVE_REFRESH_INTERVAL,
     DEFAULT_COUNTRY,
     DEFAULT_LANGUAGE,
+    DEFAULT_LOW_TYRE_PRESSURE_KPA,
+    DEFAULT_PARKED_REFRESH_MINUTES,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
+from .countries import COUNTRIES
 
 _LOGGER = logging.getLogger(__name__)
 
-COUNTRY_OPTIONS = {
-    "GB": "United Kingdom (+44)",
-    "IL": "Israel (+972)",
-    "PT": "Portugal (+351)",
-    "ES": "Spain (+34)",
-    "IT": "Italy (+39)",
-    "NL": "Netherlands (+31)",
-    "BE": "Belgium (+32)",
-    "AU": "Australia (+61)",
-}
+COUNTRY_OPTIONS = {code: country.label for code, country in COUNTRIES.items()}
 
-COUNTRY_DIAL_CODES = {
-    "GB": "44",
-    "IL": "972",
-    "PT": "351",
-    "ES": "34",
-    "IT": "39",
-    "NL": "31",
-    "BE": "32",
-    "AU": "61",
-}
+COUNTRY_DIAL_CODES = {code: country.dial_code for code, country in COUNTRIES.items()}
 
 LOGIN_METHOD_EMAIL = "email"
 LOGIN_METHOD_PHONE = "phone"
@@ -498,6 +486,31 @@ class DeepalOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(CONF_ENABLE_COMMANDS, default=data.get(CONF_ENABLE_COMMANDS, False)): bool,
                 vol.Optional(CONF_ENABLE_API_LOGGING, default=data.get(CONF_ENABLE_API_LOGGING, False)): bool,
                 vol.Optional(CONF_ENABLE_LIVE_MQTT, default=data.get(CONF_ENABLE_LIVE_MQTT, False)): bool,
+                vol.Optional(CONF_LONG_LIVE_SESSION, default=data.get(CONF_LONG_LIVE_SESSION, False)): bool,
+                vol.Optional(
+                    CONF_PARKED_REFRESH_MINUTES,
+                    default=data.get(CONF_PARKED_REFRESH_MINUTES, DEFAULT_PARKED_REFRESH_MINUTES),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0,
+                        max=120,
+                        mode=selector.NumberSelectorMode.BOX,
+                        step=1,
+                        unit_of_measurement="min",
+                    )
+                ),
+                vol.Optional(
+                    CONF_LOW_TYRE_PRESSURE_KPA,
+                    default=data.get(CONF_LOW_TYRE_PRESSURE_KPA, DEFAULT_LOW_TYRE_PRESSURE_KPA),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=150,
+                        max=350,
+                        mode=selector.NumberSelectorMode.BOX,
+                        step=1,
+                        unit_of_measurement="kPa",
+                    )
+                ),
                 vol.Optional(CONF_QR_AUTH_URL, default=""): str,
                 vol.Optional(CONF_REAUTHENTICATE, default=False): bool,
             }

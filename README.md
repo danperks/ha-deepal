@@ -20,16 +20,20 @@ This integration was built against a UK-market Deepal S07 and a Portugal-market 
 
 ## Supported Vehicle
 
-- Deepal S07: telemetry and optional remote controls.
-- Deepal S05: telemetry and optional remote controls (no charge limit or charging schedule).
-- Login regions: United Kingdom, Israel, Portugal, Spain, Italy, Netherlands, Belgium, Australia. Netherlands-delivered vehicles are often registered under Belgium (`BE`); a Dutch-dealer account can return "Account not registered" for the Netherlands and succeed when the login region is Belgium. Belgium uses the European gateway.
+- Deepal S07 (`TLV`): telemetry, opt-in live MQTT push overlay, and optional remote controls.
+- Deepal S05 (`MQTT`): telemetry, opt-in live MQTT push, and optional remote controls (no charge limit or charging schedule).
+- Deepal E07 (`SDA-MQTT`): read-only telemetry (remote commands and GPS tracker are skipped because SDA-MQTT does not expose them).
+- Login regions: 79 countries across 6 regional clusters (EU, APAC, LATAM, Middle East, Saudi Arabia, CIS), including United Kingdom, Israel, Portugal, Spain, Italy, Netherlands, Belgium, and Australia. Netherlands-delivered vehicles are often registered under Belgium (`BE`); a Dutch-dealer account can return "Account not registered" for the Netherlands and succeed when the login region is Belgium. Belgium uses the European gateway.
 
 ## Current Features
 
 - Email-code and phone/SMS login flows through Home Assistant.
 - Native Home Assistant reauthentication/repair flow when the cloud session is invalidated, plus a "Reauthenticate now" option.
 - Vehicle telemetry sensors and binary sensors.
-- Vehicle image URL sensor from the Deepal vehicle metadata.
+- Vehicle image entity (downloads the Changan CDN photo with magic-byte detection and bundled icon fallback) plus the existing vehicle image URL sensor.
+- Read-only firmware update entity (release notes and download/install progress from the 2.0 `vota` backend; no remote install action).
+- Redacted diagnostics download (protocol info, unmapped signal keys, live MQTT status, and API capture when API logging is enabled; tokens, VIN, and GPS coordinates are redacted).
+- Additive data-gated telemetry sensors and binary sensors (charging/battery power, battery voltage, charging type, lowest tyre pressure, charge finish time, OTA status, trip/yesterday mileage, insulation resistance, sunroof position, `any_window_open`, `hood`, fog lamps, air recirculation, charge flap, key battery low, configurable low-tyre threshold, `awake`, and S05 warning lights).
 - Manual refresh button.
 - Cabin climate control. On the S05, turning it on sends the driver-zone setpoint in degrees with a 15-minute run time, and turning it off sends one empty stop command.
 - Door lock, window, and boot controls. On the S05 these wake the car first and wait for its response.
@@ -81,7 +85,8 @@ No control PIN is required. Home Assistant then exposes a device tracker with th
 ## Notes
 
 - The integration polls cached cloud status every minute. S07 can also ask for refreshed vehicle data every 5 minutes when remote commands are enabled. S05 reads refreshed MQTT telemetry on that poll, and re-reads it after each command.
-- **Live MQTT** (`enable_live_mqtt`) is off by default. Turn it on from the integration's **Configure** dialog for an S05 whose `protocolType` is `MQTT`. Home Assistant then keeps one broker session open, merges partial property reports into the current state, and does not open a second MQTT connection on each poll while that session is healthy. S07 (`TLV`) and any other non-MQTT vehicle ignore the option. An S05 command (doors, windows, boot, climate, seats, or steering wheel) pauses the live session so it does not collide with the shared MQTT client id, then starts it again. If the session drops, polls fall back to the one-shot MQTT read and the session reconnects with a 5s, 15s, 60s, then 300s delay.
+- **Live MQTT** (`enable_live_mqtt`) is off by default. Turn it on from the integration's **Configure** dialog for an S05 (`MQTT`) or S07 (`TLV`). Home Assistant then keeps one broker session open and merges updates as they arrive without opening a second MQTT connection on each poll while healthy. On the S07, the session is listen-only (it never sends `properties/get/req`) and overlays live fields onto the REST baseline; **Long live MQTT session** (`long_live_session`) extends each session from 4 minutes to 30 minutes. E07 (`SDA-MQTT`) ignores live MQTT. An S05 command pauses the live session so it does not collide with the shared MQTT client id, then starts it again. If the session drops, polls fall back to REST / one-shot MQTT and the session reconnects with a 5s, 15s, 60s, then 300s delay.
+- **Parked poll interval** (`parked_refresh_minutes`) and **Low tire pressure threshold** (`low_tyre_pressure_kpa`, default 230 kPa) can be tuned in **Configure**.
 - After a command is accepted, the integration briefly polls for command result and refreshed vehicle state so Home Assistant updates faster than the normal polling interval.
 - S05 cabin temperature is sent in degrees (`ACTempSet`), not the tenths used by the S07 REST command. The EU app names its all-on parameter `ACReq`. This integration starts the cabin with the driver temperature command, so one action carries both the setpoint and the 15-minute timer, and stops it with `Cnr_AllAcOff` and empty parameters. The app's remote range is about 18–32°C. The Home Assistant entity still accepts 16–30°C.
 - S05 steering-wheel telemetry uses 2 for on and 1 or 0 for off. The switch follows that encoding. The diagnostic sensor still shows the S07 level names for the raw value.
@@ -105,6 +110,6 @@ This is early reverse-engineering work. Expect breaking changes, incomplete mode
 This integration is much better thanks to work from the community:
 
 - [@kobizz](https://github.com/kobizz) for the S05 gateway token fix and the S05 door, window, and boot controls.
-- [@BeauGiles](https://github.com/BeauGiles) for remote command signing and control PIN fixes, transient request retries, the reauthenticate option, and repair flow.
+- [@BeauGiles](https://github.com/BeauGiles) for remote command signing and control PIN fixes, transient request retries, the reauthenticate option, repair flow, and the major community improvements ported from [BeauGiles/ha-deepal-cloud](https://github.com/BeauGiles/ha-deepal-cloud) (S07 live TLV MQTT overlay, E07 SDA-MQTT read-only telemetry, firmware update, vehicle image, diagnostics, GPS jump filter, expanded country regions, and S05 fixes).
 - [@DylanTusler](https://github.com/DylanTusler) for Australian login support via the Singapore gateway.
 - The [ha-deepal-alternative](https://github.com/Sunek0/ha-deepal-alternative) contributors, whose research informed the S05 gateway token handling, S05 climate and light telemetry, the seat and steering wheel status mapping, and the steering-wheel on/off encoding.

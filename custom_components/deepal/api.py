@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import binascii
+from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime
+import email.utils
+import functools
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -24,13 +30,29 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .const import (
-    BASE_URL,
+    AC_MAX_TEMP_C,
+    AC_MIN_TEMP_C,
     CA_BASE_URL,
     DEFAULT_GATEWAY,
+    MQTT_CONFIG_TTL,
+    MQTT_TOKEN_TTL,
     REGION_GATEWAYS,
     REQUEST_ENCRYPTION_PUBLIC_KEY,
+    SDA_BASE_URL,
+    region_for_country,
 )
 from .error_codes import command_result_detail
+from .mqtt_packets import (
+    _mqtt_connect_packet,
+    _mqtt_model_code,
+    _mqtt_parse_publish,
+    _mqtt_publish_packet,
+    _mqtt_read_packet,
+    _mqtt_remaining_length,  # noqa: F401
+    _mqtt_string,  # noqa: F401
+    _mqtt_subscribe_packet,
+    _mqtt_try_parse_publish,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,11 +81,13 @@ _TRANSIENT_RETRY_DELAY = 2
 
 _REDACTED = "[redacted]"
 _MAX_LOG_STRING_LENGTH = 500
+API_CAPTURE_MAX = 2000
 _SAFE_LOG_HEADER_KEYS = ("selectcountry", "appversion", "language")
 _SENSITIVE_EXACT_KEYS = {
     "access_token",
     "authcode",
     "authorization",
+    "bcubatttracecoden",
     "bearer",
     "cactoken",
     "cacuserid",
@@ -74,13 +98,20 @@ _SENSITIVE_EXACT_KEYS = {
     "control_pin",
     "cookie",
     "deviceid",
+    "did",
     "email",
     "hwi",
     "hwid",
     "hw_id",
+    "iccid",
+    "imei",
+    "licenseplate",
     "mobile",
+    "parkingnumberdata",
     "password",
     "phone",
+    "plateno",
+    "platenumber",
     "private_key_pem",
     "privatekey",
     "public_key",
@@ -97,10 +128,21 @@ _SENSITIVE_EXACT_KEYS = {
     "signature",
     "sms",
     "token",
+    "tuid",
     "userid",
     "user_id",
     "vehicleid",
     "vin",
+}
+_PRIVATE_SIGNAL_EXACT_KEYS = _SENSITIVE_EXACT_KEYS | {
+    "alti",
+    "carlocationlatitude",
+    "carlocationlongitude",
+    "gpstime",
+    "heading",
+    "lat",
+    "lng",
+    "satnum",
 }
 _SENSITIVE_KEY_PARTS = (
     "authorization",
@@ -134,18 +176,80 @@ def _is_sensitive_log_key(key: Any) -> bool:
     )
 
 
+def _is_private_signal(name: Any) -> bool:
+    """Whether a raw signal name is exactly one that holds private data."""
+    normalized = str(name).lower().replace("-", "_")
+    return normalized in _PRIVATE_SIGNAL_EXACT_KEYS or normalized.replace("_", "") in _PRIVATE_SIGNAL_EXACT_KEYS
+
+
+def _redact_topic(topic: str) -> str:
+    """Replace device-id segments of a $vdp/<did>/<did>/... topic for logging."""
+    parts = str(topic).split("/")
+    if len(parts) > 2 and parts[0] == "$vdp":
+        parts[1] = _REDACTED
+        if len(parts) > 3 and parts[2] not in ("properties", "event", "commands", "loginout", "server"):
+            parts[2] = _REDACTED
+    return "/".join(parts)
+
+
+def _redact_named_signal(item: dict[Any, Any]) -> dict[Any, Any] | None:
+    """Redact a ``{"attrCode": name, "realTimeCarCondition": value}`` entry."""
+    if "attrCode" not in item or not _is_private_signal(item["attrCode"]):
+        return None
+    return {key: value if key in ("attrCode", "attrName") or value == "" else _REDACTED for key, value in item.items()}
+
+
+def _redact_signals(value: Any) -> Any:
+    """Redact only exactly-sensitive keys (VIN, plate, location, ids) in raw signals."""
+    if isinstance(value, dict):
+        named = _redact_named_signal(value)
+        if named is not None:
+            return named
+        return {
+            key: _REDACTED if _is_private_signal(key) else _redact_signals(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_signals(item) for item in value]
+    return value
+
+
+def _redact_command_id(value: Any) -> Any:
+    """Hide the vehicle ID that starts a command ID ("<vehicle id>_<time>_<n>")."""
+    text = str(value)
+    head, sep, tail = text.partition("_")
+    return f"{_REDACTED}{sep}{tail}" if sep and head.isdigit() else _REDACTED
+
+
+def _without_serial(path: str, body: Any) -> Any:
+    """Hide the encrypted command serial that /serial-no/get returns."""
+    if path.endswith("/serial-no/get") and isinstance(body, dict) and "data" in body:
+        return {**body, "data": _REDACTED}
+    return body
+
+
 def _redact_for_log(value: Any) -> Any:
     """Return a redacted, log-safe copy of an API payload."""
     if isinstance(value, dict):
-        return {
-            key: _REDACTED if _is_sensitive_log_key(key) else _redact_for_log(item)
-            for key, item in value.items()
-        }
+        named = _redact_named_signal(value)
+        if named is not None and str(value.get("attrCode", "")).lower().replace("-", "_") in _SENSITIVE_EXACT_KEYS:
+            return named
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            if _is_sensitive_log_key(key):
+                redacted[key] = _REDACTED
+            elif str(key).lower() == "commandid":
+                redacted[key] = _redact_command_id(item)
+            else:
+                redacted[key] = _redact_for_log(item)
+        return redacted
     if isinstance(value, list):
         return [_redact_for_log(item) for item in value]
     if isinstance(value, tuple):
         return tuple(_redact_for_log(item) for item in value)
     if isinstance(value, str):
+        if value.startswith("$vdp/"):
+            return _redact_topic(value)
         if len(value) > _MAX_LOG_STRING_LENGTH:
             return f"{value[:_MAX_LOG_STRING_LENGTH]}...[truncated {len(value) - _MAX_LOG_STRING_LENGTH} chars]"
         return value
@@ -203,76 +307,18 @@ def extract_qr_code(value: str) -> str:
     return raw
 
 
-def _mqtt_string(value: str) -> bytes:
-    data = value.encode()
-    return struct.pack("!H", len(data)) + data
-
-
-def _mqtt_remaining_length(length: int) -> bytes:
-    out = bytearray()
-    while True:
-        encoded = length % 128
-        length //= 128
-        if length:
-            encoded |= 128
-        out.append(encoded)
-        if not length:
-            return bytes(out)
-
-
-def _mqtt_connect_packet(client_id: str, username: str, password: str, keepalive: int = 60) -> bytes:
-    payload = _mqtt_string(client_id) + _mqtt_string(username) + _mqtt_string(password)
-    variable = _mqtt_string("MQTT") + bytes([4, 0xC2]) + struct.pack("!H", max(0, min(65535, int(keepalive))))
-    body = variable + payload
-    return bytes([0x10]) + _mqtt_remaining_length(len(body)) + body
-
-
-def _mqtt_subscribe_packet(packet_id: int, topics: list[str]) -> bytes:
-    payload = b"".join(_mqtt_string(topic) + b"\x01" for topic in topics)
-    body = struct.pack("!H", packet_id) + payload
-    return bytes([0x82]) + _mqtt_remaining_length(len(body)) + body
-
-
-def _mqtt_publish_packet(topic: str, payload: dict[str, Any]) -> bytes:
-    body = _mqtt_string(topic) + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
-    return bytes([0x30]) + _mqtt_remaining_length(len(body)) + body
+_SSL_CONTEXT: ssl.SSLContext | None = None
 
 
 async def _open_mqtt_connection(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Open the vehicle broker TLS socket. Tests replace this with a local server."""
-    context = await asyncio.to_thread(ssl.create_default_context)
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = await asyncio.to_thread(ssl.create_default_context)
     return await asyncio.wait_for(
-        asyncio.open_connection(host, port, ssl=context, server_hostname=host),
+        asyncio.open_connection(host, port, ssl=_SSL_CONTEXT, server_hostname=host),
         timeout=15,
     )
-
-
-async def _mqtt_read_packet(reader: asyncio.StreamReader) -> tuple[int, bytes]:
-    first = (await reader.readexactly(1))[0]
-    multiplier = 1
-    remaining = 0
-    while True:
-        byte = (await reader.readexactly(1))[0]
-        remaining += (byte & 0x7F) * multiplier
-        if not byte & 0x80:
-            break
-        multiplier *= 128
-    return first, await reader.readexactly(remaining)
-
-
-def _mqtt_parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], int | None]:
-    pos = 0
-    topic_len = struct.unpack("!H", body[pos : pos + 2])[0]
-    pos += 2
-    topic = body[pos : pos + topic_len].decode(errors="replace")
-    pos += topic_len
-    packet_id: int | None = None
-    qos = (first >> 1) & 0x03
-    if qos:
-        packet_id = struct.unpack("!H", body[pos : pos + 2])[0]
-        pos += 2
-    payload = json.loads(body[pos:].decode())
-    return topic, payload, packet_id
 
 
 def _b64decode(value: str) -> bytes:
@@ -508,11 +554,119 @@ def _relative_humidity_percent(absolute_gm3: float | None, temperature_c: float 
     return round(min(100.0, 100.0 * vapour_pressure / saturation), 1)
 
 
+# S05 cabin temperature placeholder sent when the sensor has no reading.
+S05_NO_CABIN_TEMP_C = 87.5
+POWER_READY = 2
+SDA_CONDITION_PATH = "/app-apigw/sda-app-control/api/v1/sda-app/car-ctrl/getCarConditionByCarId"
+_SDA_SIGNAL_KEYS = ("BcuSocDisp", "VIUSocDisp", "VcuResiMilg", "CdcTotMilg", "DrvrDoorSts")
+VOTA_READS: dict[str, str] = {
+    "current_version": "current-version",
+    "latest_version": "latest-version",
+    "upgrade_status": "get-upgrade-status",
+}
+_KEEPALIVE_KEYS = frozenset({"latestDate", "connectStatus"})
+LIVE_CHARGE_STATES = {0: "Not Charging", 1: "Charging", 2: "Charge Complete", 3: "Paused", 4: "Waiting"}
+RATE_LIMIT_CODES = frozenset({"CAC_1_1_01_033", "CAC_1_1_01_051"})
+_RESERVED_ATTRIBUTES = frozenset(
+    {"friendly_name", "icon", "entity_picture", "unit_of_measurement", "device_class", "state_class", "supported_features", "attribution"}
+)
+
+S05_WARNING_LIGHT_SIGNALS = frozenset(
+    {
+        "batt12VLightStatus",
+        "tpmsLightStatus",
+        "absLightStatus",
+        "airBagLightStatus",
+        "brakeFluidLightStatus",
+        "brakeLightStatus",
+        "epsLightStatus",
+        "powerLimitLightStatus",
+        "powerSystemLightStatus",
+        "bcuBattSocLightStatus",
+        "coolanTemperatureLightStatus",
+    }
+)
+S05_WARNING_REGISTERS = (
+    "airBagSysStatus",
+    "absAntiLockBrakingSysStatus",
+    "powerSteeringSysStatus",
+)
+
+_TLV_MAPPED_KEYS = frozenset(
+    {
+        "driverDoor",
+        "passengerDoor",
+        "leftRearDoor",
+        "rightRearDoor",
+        "driverDoorLock",
+        "passengerDoorLock",
+        "leftAnteriorWindowDegree",
+        "rightAnteriorWindowDegree",
+        "leftRearWindowDegree",
+        "rightRearWindowDegree",
+        "highBeam",
+        "lowBeam",
+        "positionLamp",
+        "turnLndicatorLeft",
+        "turnLndicatorRight",
+        "lfTyrePressure",
+        "rfTyrePressure",
+        "lrTyrePressure",
+        "rrTyrePressure",
+        "remainedPowerMile",
+        "totalOdometer",
+        "vehicleSpeed",
+        "soc",
+        "socDsp",
+        "chargeSoc",
+        "chargDeltMins",
+        "obcChrgInpAcI",
+        "totalCurrent",
+        "vehicleTemperature",
+        "innerHumidity",
+        "airConditioningSetTemperature",
+        "lfPressureWarning",
+        "rfPressureWarning",
+        "lrPressureWarning",
+        "rrPressureWarning",
+        "hood",
+        "energytrunk",
+        "frontFoglamp",
+        "rearFoglamp",
+        "lat",
+        "lng",
+        "alti",
+        "heading",
+        "satNum",
+        "gpsTime",
+        "powerStatusFeedBack",
+        "insulateResistance",
+        "carStatus",
+        "acChargeGunConnectionState",
+        "dcDhargeGunConnectionState",
+        "dcChargeGunConnectionState",
+        "totalVoltage",
+        "frontReqWindLevel",
+        "steeringWheelHeating",
+        "driverSeatHeatStatus",
+        "driverSeatAirStatus",
+        "passengerSeatHeatStatus",
+        "passengerSeatAirStatus",
+    }
+)
+
+
+def _s05_cabin_temp_c(value: Any) -> float | None:
+    """S05 cabin temperature in C, or None for the car's 87.5 C placeholder."""
+    temp = _as_float(value)
+    return None if temp == S05_NO_CABIN_TEMP_C else temp
+
+
 def _s05_humidity_percent(params: dict[str, Any]) -> float | None:
     """Convert S05 MQTT ``innerHumidity`` into a relative humidity percentage."""
     return _relative_humidity_percent(
         _absolute_humidity_gm3(params.get("innerHumidity")),
-        _as_float(params.get("vehicleTemperature")),
+        _s05_cabin_temp_c(params.get("vehicleTemperature")),
     )
 
 
@@ -705,7 +859,7 @@ def _first(params: dict[str, Any], *keys: str) -> Any:
 
 def _s05_condition_from_params(params: dict[str, Any]) -> dict[str, Any]:
     latest = _first(params, "latestDate", "lastUpdatedAt")
-    inside_c = _as_float(params.get("vehicleTemperature"))
+    inside_c = _s05_cabin_temp_c(params.get("vehicleTemperature"))
     outside_c = _as_float(_first(params, "outsideTemperature", "externalTemperature"))
     target_c = _as_float(params.get("airConditioningSetTemperature"))
     charge_state = _charge_state(params.get("ChrgSts"))
@@ -731,17 +885,32 @@ def _s05_condition_from_params(params: dict[str, Any]) -> dict[str, Any]:
             "epbSts": _as_int(params.get("electronichandbrakeStatus")),
             "steeringWheelHeater": _as_int(params.get("steeringWheelHeating")),
             "steeringWheelHeaterLevel": _as_int(params.get("steeringWheelHeating")),
+            "mileageYesterday": _as_float(params.get("totalMeterYesterday")),
+            "tripMileage": _as_float(params.get("igniteCumulativeMileage")),
+            "insulateResistance": _as_float(params.get("insulateResistance")),
+            "keyLowPower": _as_int(params.get("keyLowPower")),
         },
         "hvac": {
             "insideTemp": inside_c * 10 if inside_c is not None else None,
             "outsideTemp": outside_c * 10 if outside_c is not None else None,
             "insideHumidity": _s05_humidity_percent(params),
+            "insideHumidityRaw": _as_float(params.get("innerHumidity")),
             "remoteTemp": target_c * 10 if target_c is not None else None,
             "acStatus": _as_int(params.get("airStatus")),
             "defrostStatus": _as_int(params.get("frontDefrostStatus")),
             "insideAirQualityLevel": _as_int(params.get("airPurifierStatus")),
             "airRecycleStatus": _as_int(params.get("airRecycleStatus")),
             "fanLevel": _as_int(params.get("airConditioningHairRatings")),
+        },
+        "warningLights": {
+            "battery12v": _as_int(params.get("batt12VLightStatus")),
+            "tpms": _as_int(params.get("tpmsLightStatus")),
+            "brakeFluid": _as_int(params.get("brakeFluidLightStatus")),
+            "brake": _as_int(params.get("brakeLightStatus")),
+            "powerLimit": _as_int(params.get("powerLimitLightStatus")),
+            "powerSystem": _as_int(params.get("powerSystemLightStatus")),
+            "tractionBatteryLow": _as_int(params.get("bcuBattSocLightStatus")),
+            "coolantTemperature": _as_int(params.get("coolanTemperatureLightStatus")),
         },
         "charge": {
             "chargeStatus": _shared_charge_status(charge_state),
@@ -844,6 +1013,523 @@ def _s05_condition_from_params(params: dict[str, Any]) -> dict[str, Any]:
     return condition
 
 
+def _drop_none(value: Any) -> Any:
+    """Return a copy of a nested dict without None leaves or emptied dicts."""
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, item in value.items():
+        item = _drop_none(item)
+        if item is None or item == {}:
+            continue
+        out[key] = item
+    return out
+
+
+def _tenths(value: Any) -> float | None:
+    """Celsius as tenths of a degree for the shared condition shape."""
+    parsed = _as_float(value)
+    return parsed * 10 if parsed is not None else None
+
+
+def _max_known(*values: int | None) -> int | None:
+    """Return the highest known int value, or None if none are present."""
+    return max((value for value in values if value is not None), default=None)
+
+
+def _lit(value: Any) -> int | None:
+    """1 for a lit S07 light, 0 for off, None for anything else (such as 3)."""
+    number = _as_int(value)
+    return number if number in (0, 1) else None
+
+
+def _open_or_closed(value: Any) -> int | None:
+    """1 for open, 0 for closed, None for anything else (such as 3)."""
+    number = _as_int(value)
+    return number if number in (0, 1) else None
+
+
+def _live_charge_minutes(value: Any) -> int | None:
+    """Minutes to full, or None for 0 and the 8191 placeholder."""
+    minutes = _as_int(value)
+    return minutes if minutes is not None and 0 < minutes < _CHARGE_TIME_SENTINEL else None
+
+
+def _live_car_status(value: Any) -> int | None:
+    """Return the live carStatus when it is 1 (in use) or 2 (parked)."""
+    status = _as_int(value)
+    return status if status in (1, 2) else None
+
+
+def _live_seat_level(value: Any) -> int | None:
+    """S07 live seat gear over MQTT: 0-3, with 6 meaning off."""
+    level = _as_int(value)
+    if level == 6:
+        return 0
+    return level if level in (0, 1, 2, 3) else None
+
+
+def clamp_ac_temperature(target_c: float) -> float:
+    """Clamp an air-conditioning target to what the gateway accepts."""
+    return min(AC_MAX_TEMP_C, max(AC_MIN_TEMP_C, float(target_c)))
+
+
+def door_locked(value: Any) -> bool | None:
+    """Whether a door lock reads locked (0); None when missing or 3 (no reading)."""
+    parsed = _as_int(value)
+    return None if parsed is None or parsed == 3 else parsed == 0
+
+
+def _rest_fuel(raw: Any) -> dict[str, Any]:
+    """Map the REST fuel block onto canonical keys, or {} when no positive reading exists."""
+    if not isinstance(raw, dict):
+        return {}
+    range_km = next((_as_int(raw.get(key)) for key in _FUEL_RANGE_KEYS if _as_int(raw.get(key))), None)
+    fuel = {
+        "levelPercent": _percent_or_none(_as_int(_first(raw, "leftPercent", "levelPercent"))),
+        "volumeL": _as_float(_first(raw, "leftVolume", "volumeL")),
+        "remainingRangeKm": range_km,
+    }
+    if not any(isinstance(value, int | float) and value > 0 for value in fuel.values()):
+        return {}
+    return {key: value for key, value in fuel.items() if value is not None}
+
+
+def _s05_rest_waiting_for_schedule(condition: dict[str, Any]) -> None:
+    """Normalize S05 REST chargeStatus 8 (waiting for schedule) to plugged, not charging."""
+    charge = condition.get("charge")
+    if isinstance(charge, dict) and _as_int(charge.get("chargeStatus")) == 8:
+        charge["chargeStatus"] = 0
+        charge["chargeConStatus"] = 3
+
+
+def s05_warning_registers(rest_condition: dict[str, Any]) -> dict[str, Any]:
+    """Return warning registers from an S05 REST condition when the car is not off."""
+    status = rest_condition.get("vehicleStatus")
+    if not isinstance(status, dict) or _as_int(status.get("powerStatus")) == 0:
+        return {}
+    return {key: status[key] for key in S05_WARNING_REGISTERS if status.get(key) is not None}
+
+
+def drop_stale_warning_lights(accumulated: dict[str, Any], params: dict[str, Any]) -> None:
+    """Drop stale wake self-test light bits when power transitions into ready."""
+    incoming = _as_int(params.get("powerStatusFeedBack"))
+    if incoming != POWER_READY:
+        return
+    if _as_int(accumulated.get("powerStatusFeedBack")) == POWER_READY:
+        return
+    for key in S05_WARNING_LIGHT_SIGNALS - params.keys():
+        accumulated.pop(key, None)
+
+
+def drop_parked_current(accumulated: dict[str, Any], params: dict[str, Any]) -> None:
+    """Forget pack current once a switched-off S07 reports voltage without it."""
+    if "totalVoltage" not in params or "totalCurrent" in params or _as_int(params.get("powerStatusFeedBack")) != 0:
+        return
+    accumulated.pop("totalCurrent", None)
+    accumulated.pop("battDCChrgInCurr", None)
+
+
+def _live_plug_state(params: dict[str, Any]) -> dict[str, Any]:
+    """Translate S07 live gun states onto danperks/ha-deepal's charge fields.
+
+    Preserves this integration's polarity: ``chargeConStatus == 3`` means AC
+    plugged (0 unplugged), and ``dcChargeGunConnectStatus == 0`` means DC
+    plugged (1 unplugged).
+    """
+    ac = _as_int(params.get("acChargeGunConnectionState"))
+    dc = _as_int(_first(params, "dcDhargeGunConnectionState", "dcChargeGunConnectionState"))
+    if ac == 0 and dc == 0:
+        return {"chargeConStatus": 0, "dcChargeGunConnectStatus": 1, "chargeStatus": 1, "remainChargeTime": 0}
+    state: dict[str, Any] = {}
+    if ac == 1:
+        state["chargeConStatus"] = 3
+    if dc == 1:
+        state["dcChargeGunConnectStatus"] = 0
+        state["chargeConStatus"] = 3
+    elif dc == 0 and ac == 1:
+        state["dcChargeGunConnectStatus"] = 1
+    charging = _as_int(params.get("batteryChargeStatus"))
+    if state and charging in LIVE_CHARGE_STATES:
+        state["chargeStatus"] = 6 if charging == 1 else 1
+        if charging != 1:
+            state["remainChargeTime"] = 0
+    return state
+
+
+def _tlv_condition_overlay(params: dict[str, Any]) -> dict[str, Any]:
+    """Map S07 (TLV) live MQTT signals onto the shared REST condition shape.
+
+    Keeps danperks/ha-deepal's existing front door/window order and seat
+    positions (``rightFront`` = driver, ``leftFront`` = passenger) so live
+    pushes agree with existing entities and history.
+    """
+    degrees = [
+        _as_int(params.get("leftAnteriorWindowDegree")),
+        _as_int(params.get("rightAnteriorWindowDegree")),
+        _as_int(params.get("leftRearWindowDegree")),
+        _as_int(params.get("rightRearWindowDegree")),
+    ]
+    window: dict[str, Any] = {}
+    if all(degree is not None and 0 <= degree <= 100 for degree in degrees):
+        window = {"openDegree": degrees, "windows": [1 if degree else 0 for degree in degrees]}
+    doors = [
+        _as_int(params.get("driverDoor")),
+        _as_int(params.get("passengerDoor")),
+        _as_int(params.get("leftRearDoor")),
+        _as_int(params.get("rightRearDoor")),
+    ]
+    push_lat = _as_float(params.get("lat"))
+    push_lng = _as_float(params.get("lng"))
+    location_geo: dict[str, Any] | None = {
+        "lat": push_lat,
+        "lng": push_lng,
+        "alti": _as_float(params.get("alti")),
+        "heading": _as_float(params.get("heading")),
+        "satNum": _as_int(params.get("satNum")),
+        "gpsTime": params.get("gpsTime"),
+    }
+    if push_lat in (None, 0.0) and push_lng in (None, 0.0):
+        location_geo = None
+    overlay = {
+        "vehicleStatus": {
+            "drvMileage": _as_int(params.get("remainedPowerMile")),
+            "totalMileage": _as_float(params.get("totalOdometer")),
+            "powerStatus": _as_int(params.get("powerStatusFeedBack")),
+            "steeringWheelHeater": (
+                {1: 0, 2: 1}.get(sw)
+                if (sw := _as_int(params.get("steeringWheelHeating"))) is not None
+                else None
+            ),
+            "status": _live_car_status(params.get("carStatus")),
+            "speed": _as_float(params.get("vehicleSpeed")),
+            "soc": _percent_or_none(_as_int(_first(params, "socDsp", "soc"))),
+            "insulateResistance": _as_float(params.get("insulateResistance")),
+        },
+        "charge": {
+            "soc": _percent_or_none(_as_int(_first(params, "socDsp", "soc"))),
+            "maxSocPercent": _percent_or_none(_as_int(params.get("chargeSoc"))),
+            "remainChargeTime": _live_charge_minutes(params.get("chargDeltMins")),
+            "acChargeCurrent": _as_float(params.get("obcChrgInpAcI")),
+            "dcChargeCurrent": _as_float(params.get("totalCurrent")),
+            **_live_plug_state(params),
+        },
+        "door": {
+            "doors": doors if None not in doors else None,
+            "driverLock": _as_int(params.get("driverDoorLock")),
+            "passengerLock": _as_int(params.get("passengerDoorLock")),
+            "hood": _as_int(params.get("hood")),
+            "trunk": _open_or_closed(params.get("energytrunk")),
+        },
+        "window": window,
+        "seat": {
+            "rightFront": {
+                "heatStatus": _live_seat_level(params.get("driverSeatHeatStatus")),
+                "ventStatus": _live_seat_level(params.get("driverSeatAirStatus")),
+            },
+            "leftFront": {
+                "heatStatus": _live_seat_level(params.get("passengerSeatHeatStatus")),
+                "ventStatus": _live_seat_level(params.get("passengerSeatAirStatus")),
+            },
+        },
+        "lamp": {
+            "highBeam": _as_int(params.get("highBeam")),
+            "lowBeam": _as_int(params.get("lowBeam")),
+            "positionLamp": _as_int(params.get("positionLamp")),
+            "leftTurn": _as_int(params.get("turnLndicatorLeft")),
+            "rightTurn": _as_int(params.get("turnLndicatorRight")),
+            "frontFoglamp": _as_int(params.get("frontFoglamp")),
+            "rearFoglamp": _as_int(params.get("rearFoglamp")),
+        },
+        "tire": {
+            position: {"pressure": _as_float(params.get(key)), "warning": _as_int(params.get(warning))}
+            for position, key, warning in (
+                ("leftFront", "lfTyrePressure", "lfPressureWarning"),
+                ("rightFront", "rfTyrePressure", "rfPressureWarning"),
+                ("leftBack", "lrTyrePressure", "lrPressureWarning"),
+                ("rightBack", "rrTyrePressure", "rrPressureWarning"),
+            )
+        },
+        "hvac": {
+            "insideTemp": _tenths(params.get("vehicleTemperature")),
+            "insideHumidity": cabin_humidity_percent(params.get("innerHumidity")),
+            "remoteTemp": _tenths(params.get("airConditioningSetTemperature")),
+        },
+        "warningLights": {
+            "battery12v": _lit(params.get("batt12VLightStatus")),
+            "tpms": _lit(params.get("tpmsLightStatus")),
+            "brakeFluid": _lit(params.get("brakeFluidLightStatus")),
+            "brake": _lit(params.get("brakeLightStatus")),
+            "powerLimit": _lit(params.get("powerLimitLightStatus")),
+            "powerSystem": _lit(params.get("powerSystemLightStatus")),
+            "tractionBatteryLow": _lit(params.get("bcuBattSocLightStatus")),
+            "coolantTemperature": _lit(params.get("coolanTemperatureLightStatus")),
+        },
+        "locationGeo": location_geo,
+        "rawMqtt": dict(params),
+    }
+    return _drop_none(overlay)
+
+
+def merge_condition(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Return ``base`` with ``overlay`` deep-merged on top."""
+    merged = dict(base)
+    for key, value in overlay.items():
+        current = merged.get(key)
+        merged[key] = merge_condition(current, value) if isinstance(current, dict) and isinstance(value, dict) else value
+    return merged
+
+
+def _sda_params_from_body(body: Any) -> dict[str, Any]:
+    """Extract the flat signal dict from an E07 SDA condition response."""
+    if not isinstance(body, dict):
+        return {}
+    candidates: list[Any] = [body]
+    for key in ("data", "result", "condition"):
+        nested = body.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+            for inner_key in ("data", "params", "carCondition"):
+                inner = nested.get(inner_key)
+                if isinstance(inner, dict):
+                    candidates.append(inner)
+    for candidate in candidates:
+        if any(key in candidate for key in _SDA_SIGNAL_KEYS):
+            return candidate
+    return {}
+
+
+def _sda_status(value: Any, closed_value: int = 2) -> int | None:
+    """Map an SDA status signal to 1 (open) or 0 (closed), or None if absent."""
+    parsed = _as_int(value)
+    if parsed is None:
+        return None
+    return 0 if parsed == closed_value else 1
+
+
+def _sda_lock(value: Any) -> int | None:
+    """Map an SDA lock signal to REST convention (0 = locked, 2 means locked on E07)."""
+    parsed = _as_int(value)
+    if parsed is None:
+        return None
+    return 0 if parsed == 2 else 1
+
+
+def _sda_gun_connected(value: int | None) -> bool | None:
+    """Whether an E07 connector signal says plugged in (0 and 1 mean unplugged)."""
+    return None if value is None else value not in (0, 1)
+
+
+def _sda_charge_status(
+    raw_status: int | None,
+    ac_amps: float | None,
+    dc_amps: float | None,
+    battery_amps: float | None,
+) -> int | None:
+    """Map E07 BcuChrgSts onto REST charge status (6 = charging, 1 = not)."""
+    if raw_status in (1, 2, 3, 4):
+        return 6
+    if raw_status == 0:
+        return 1
+    if (ac_amps and ac_amps > 0.5) or (dc_amps and dc_amps > 0.5) or (battery_amps and battery_amps < -0.5):
+        return 6
+    return None if raw_status is None else 1
+
+
+def _sda_condition_from_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Map flat E07 SDA condition signals into the shared nested condition shape."""
+    soc = _percent_or_none(_as_int(params.get("VIUSocDisp")))
+    if soc is None:
+        raw_soc = _as_float(params.get("BcuSocDisp"))
+        soc = _percent_or_none(round(raw_soc)) if raw_soc is not None else None
+    ac_connected = _sda_gun_connected(_as_int(params.get("AcChrgCnctrSts")))
+    dc_connected = _sda_gun_connected(_as_int(params.get("DcChrgCnctrSts")))
+    battery_amps = _as_float(params.get("BcuBattI"))
+    ac_amps = _as_float(params.get("ObcChrgInpAcIL1"))
+    dc_amps = _as_float(params.get("ObcChrgDcI"))
+    charge_status = _sda_charge_status(_as_int(params.get("BcuChrgSts")), ac_amps, dc_amps, battery_amps)
+    cable_connected = True if charge_status == 6 or dc_connected else ac_connected
+    charge_minutes = remaining_charge_minutes(
+        params.get("BcuChrgTiDisp"),
+        actively_charging=charge_status == 6,
+    )
+    return {
+        "lastUpdatedAt": int(time.time() * 1000),
+        "vehicleStatus": {
+            "soc": soc,
+            "drvMileage": _as_int(params.get("VcuResiMilg")),
+            "totalMileage": _as_float(params.get("CdcTotMilg")),
+            "speed": _as_float(params.get("EspVehSpd")),
+            "engineSts": _as_int(params.get("VcuRdySts")),
+            "connectStatus": 1,
+            "powerStatus": _as_int(params.get("BcmPwrStsFb")),
+            "steeringWheelHeater": _as_int(params.get("SteeringHeat")),
+        },
+        "charge": {
+            "chargeStatus": charge_status,
+            "chargeConStatus": _connection_code(cable_connected),
+            "dcChargeGunConnectStatus": _dc_gun_code(dc_connected),
+            "chargeCurrent": max(0.0, -battery_amps) if battery_amps is not None else None,
+            "acChargeCurrent": ac_amps,
+            "dcChargeCurrent": dc_amps,
+            "remainChargeTime": charge_minutes,
+            "maxSocPercent": _percent_or_none(_as_int(params.get("TboxSocChrgTarSet"))),
+        },
+        "door": {
+            "doors": [
+                _sda_status(params.get("DrvrDoorSts")),
+                _sda_status(params.get("PassDoorSts")),
+                _sda_status(params.get("LeReDoorSts")),
+                _sda_status(params.get("RiReDoorSts")),
+            ],
+            "trunk": _sda_status(params.get("ObjStTypePLGDoorSt")),
+            "hood": _sda_status(params.get("FrtGateSts")),
+            "driverLock": _sda_lock(params.get("DrvrDoorLockLogicSts")),
+            "passengerLock": _sda_lock(params.get("PassDoorLockLogicSts")),
+        },
+        "window": {
+            "windows": [
+                _as_int(params.get("DrvrWinPos")),
+                _as_int(params.get("PassWinPos")),
+                _as_int(params.get("LeReWinPos")),
+                _as_int(params.get("RiReWinPos")),
+            ],
+        },
+        "hvac": {
+            "insideTemp": _tenths(params.get("ITMSAcIntT")),
+            "remoteTemp": _tenths(params.get("ITMSDrvrAutT")),
+            "acStatus": _as_int(params.get("ITMSACOnOff")),
+            "insidePm25": _as_float(params.get("ITMSPm25InCarDens")),
+            "insideAirQualityLevel": _as_int(params.get("ITMSAirQlyInCarLvl")),
+            "defrostStatus": _as_int(params.get("ITMSFrntDefroster")),
+        },
+        "seat": {
+            "rightFront": {
+                "heatStatus": _as_int(params.get("DrHeatGear")),
+                "ventStatus": _as_int(params.get("DrVentGear")),
+            },
+            "leftFront": {
+                "heatStatus": _as_int(params.get("PsgHeatGear")),
+                "ventStatus": _as_int(params.get("PsgVentGear")),
+            },
+            "leftBack": {
+                "heatStatus": _as_int(params.get("RearLeHeatGear")),
+                "ventStatus": _as_int(params.get("RearLeVentGear")),
+            },
+            "rightBack": {
+                "heatStatus": _as_int(params.get("RearRiHeatGear")),
+                "ventStatus": _as_int(params.get("RearRiVentGear")),
+            },
+        },
+        "lamp": {
+            "highBeam": _max_known(
+                _as_int(params.get("HCM_LeHiBeSt")),
+                _as_int(params.get("HCM_RiHiBeSt")),
+            ),
+            "lowBeam": _max_known(
+                _as_int(params.get("HCM_LeLoBeSt")),
+                _as_int(params.get("HCM_RiLoBeSt")),
+            ),
+        },
+        "rawSda": params,
+    }
+
+
+def _signal_keys_used(function: Any) -> frozenset[str]:
+    tree = ast.parse(inspect.getsource(function))
+    keys: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "get":
+            args = node.args[:1]
+        elif isinstance(func, ast.Name) and func.id == "_first":
+            args = node.args[1:]
+        else:
+            continue
+        keys.update(a.value for a in args if isinstance(a, ast.Constant) and isinstance(a.value, str))
+    return frozenset(keys)
+
+
+@functools.cache
+def _sda_mapped_keys() -> frozenset[str]:
+    return _signal_keys_used(_sda_condition_from_params)
+
+
+@functools.cache
+def _s05_mapped_keys() -> frozenset[str]:
+    return _signal_keys_used(_s05_condition_from_params)
+
+
+def _unmapped_attributes(raw: Any, mapped_keys: frozenset[str]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    redacted = _redact_signals(raw)
+    return {
+        str(key): redacted[key]
+        for key in sorted(set(raw) - mapped_keys, key=str)
+        if str(key) not in _RESERVED_ATTRIBUTES
+    }
+
+
+def sda_unmapped_attributes(raw: Any) -> dict[str, Any]:
+    """Return unmapped E07 SDA signals with private fields redacted."""
+    return _unmapped_attributes(raw, _sda_mapped_keys())
+
+
+def mqtt_unmapped_attributes(raw: Any) -> dict[str, Any]:
+    """Return unmapped S05 MQTT signals with private fields redacted."""
+    return _unmapped_attributes(raw, _s05_mapped_keys())
+
+
+def tlv_unmapped_attributes(raw: Any) -> dict[str, Any]:
+    """Return unmapped S07 TLV live MQTT signals with private fields redacted."""
+    return _unmapped_attributes(raw, _TLV_MAPPED_KEYS)
+
+
+def unmapped_signal_keys(raw: dict[str, Any], *, sda: bool, tlv: bool = False) -> list[str]:
+    """Return raw signal names in ``raw`` that the condition mapper ignores."""
+    if tlv:
+        return sorted(set(raw) - _TLV_MAPPED_KEYS)
+    mapper = _sda_condition_from_params if sda else _s05_condition_from_params
+    return sorted(set(raw) - _signal_keys_used(mapper))
+
+
+def parse_retry_after(value: Any, now: datetime | None = None) -> float | None:
+    """Parse an HTTP Retry-After header (delta seconds or HTTP date)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - (now or datetime.now(UTC))).total_seconds()
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def _session_invalid_message(msg: Any) -> bool:
+    text = str(msg or "").lower()
+    return "invalided token" in text or "invalid token" in text or "token expired" in text
+
+
+def is_transient_error(err: BaseException) -> bool:
+    """Return whether an error is likely a temporary network/server outage."""
+    if isinstance(err, (DeepalAuthError, DeepalCommandNotReady, DeepalRateLimitError, DeepalSessionInvalidated)):
+        return False
+    return isinstance(err, (TimeoutError, ConnectionError, OSError, ClientError, DeepalApiError))
+
+
 class DeepalApiError(Exception):
     """Base API error."""
 
@@ -862,6 +1548,24 @@ class DeepalCommandNotReady(DeepalApiError):
 
 class DeepalRateLimitError(DeepalApiError):
     """The API rate-limited the request."""
+
+    def __init__(self, message: str = "", *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class DeepalSessionInvalidated(DeepalApiError):
+    """The CA gateway rejected the session token as invalid or expired."""
+
+
+def _exception_for_http_error(status: int, headers: Any, path: str) -> DeepalApiError:
+    """Map an HTTP error status to the appropriate exception."""
+    if status in (401, 403):
+        return DeepalAuthError(f"Deepal auth failed: HTTP {status}")
+    if status == 429:
+        retry_after = parse_retry_after(headers.get("Retry-After") if headers is not None else None)
+        return DeepalRateLimitError(f"Deepal rate limit: HTTP 429 for {path}", retry_after=retry_after)
+    return DeepalApiError(f"Deepal HTTP error {status} for {path}")
 
 
 @dataclass(slots=True)
@@ -892,13 +1596,19 @@ class DeepalClient:
         control_pin: str | None = None,
         cac_token: str | None = None,
         user_id: str | None = None,
+        ca_token_kind: str | None = None,
+        on_ca_token_kind: Callable[[str], None] | None = None,
+        on_tokens_refreshed: Callable[[], None] | None = None,
     ) -> None:
         self._session = session
         self.tokens = DeepalTokens(access_token, refresh_token)
         self.country = country
         region = REGION_GATEWAYS.get((country or "").upper())
-        self.base_url = region["base_url"] if region else BASE_URL
-        self.gateway_prefix = region["gateway"] if region else DEFAULT_GATEWAY
+        cluster = region_for_country(country)
+        self.base_url = region["base_url"] if region else cluster["base_url"]
+        self.gateway_prefix = region["gateway"] if region else cluster["gateway"]
+        self.ca_base_url = cluster.get("ca_base_url", CA_BASE_URL)
+        self.sda_base_url = cluster.get("sda_base_url", SDA_BASE_URL)
         self.language = language
         self.app_version = app_version
         self.device_id = device_id
@@ -908,7 +1618,16 @@ class DeepalClient:
         self.control_pin = control_pin
         self.cac_token = cac_token
         self.user_id = user_id
+        self.ca_token_kind = ca_token_kind
+        self.on_ca_token_kind = on_ca_token_kind
+        self.on_tokens_refreshed = on_tokens_refreshed
         self._ca_tsp_token: str | None = None
+        self._token_refresh_lock = asyncio.Lock()
+        self._mqtt_config_cache: dict[str, tuple[dict[str, Any], float]] = {}
+        self._mqtt_token_cache: tuple[str, float] | None = None
+        self._sda_last_change: tuple[dict[str, Any], int] | None = None
+        self.api_capture: deque[dict[str, Any]] = deque(maxlen=API_CAPTURE_MAX)
+        self.last_mqtt_model_code: str | None = None
         self._private_key = self._load_private_key(private_key_pem) if private_key_pem else None
         # One broker client id (login_did) per account. The live session, the
         # one-shot poll, and S05 commands all take this lock before connecting.
@@ -999,7 +1718,13 @@ class DeepalClient:
         ciphertext = public_key.encrypt(value.encode(), padding.PKCS1v15())
         return base64.b64encode(ciphertext).decode()
 
-    def _headers(self, *, include_auth: bool = True, tsp_token: str | None = None) -> dict[str, str]:
+    def _headers(
+        self,
+        *,
+        include_auth: bool = True,
+        tsp_token: str | None = None,
+        header_overrides: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         headers = {
             "authorization": "",
             "appid": "ca",
@@ -1025,7 +1750,18 @@ class DeepalClient:
             user_token = tsp_token or self.tokens.access_token.partition("|")[0]
             headers["X-Tsp-User-Token"] = user_token
             headers["X-VCS-User-Token"] = user_token
+        if header_overrides:
+            headers.update(header_overrides)
         return headers
+
+    def _capture(self, kind: str, **fields: Any) -> None:
+        if not self.enable_api_logging:
+            return
+        self.api_capture.append({"ts": datetime.now(UTC).isoformat(), "kind": kind, **fields})
+
+    def _invalidate_mqtt_caches(self) -> None:
+        self._mqtt_config_cache.clear()
+        self._mqtt_token_cache = None
 
     async def _post(
         self,
@@ -1036,8 +1772,13 @@ class DeepalClient:
         base_url: str | None = None,
         tsp_token: str | None = None,
         retry: bool = True,
+        method: str = "POST",
+        query: dict[str, Any] | None = None,
+        header_overrides: dict[str, str] | None = None,
+        return_body: bool = False,
+        allow_token_refresh: bool = True,
     ) -> Any:
-        """POST one request, retrying transient network failures when ``retry`` is set.
+        """Send one API request, retrying transient network failures when ``retry`` is set.
 
         Physical vehicle commands must pass ``retry=False``: a request that timed
         out may still have reached the car, and resending it repeats the action.
@@ -1047,29 +1788,52 @@ class DeepalClient:
         if self.gateway_prefix != DEFAULT_GATEWAY and path.startswith(DEFAULT_GATEWAY + "/"):
             path = self.gateway_prefix + path[len(DEFAULT_GATEWAY):]
         url = f"{base_url}{path}"
-        headers = self._headers(include_auth=include_auth, tsp_token=tsp_token)
+        headers = self._headers(
+            include_auth=include_auth,
+            tsp_token=tsp_token,
+            header_overrides=header_overrides,
+        )
+        stale_access_token = self.tokens.access_token
         started_at = time.monotonic()
         request_payload = payload or {}
         if self.enable_api_logging:
+            redacted_req = _redact_for_log(request_payload)
             _LOGGER.warning(
                 "Deepal API debug request path=%s headers=%s payload=%s",
                 path,
                 _safe_log_headers(headers),
-                _redact_for_log(request_payload),
+                redacted_req,
+            )
+            self._capture(
+                "request",
+                method=method,
+                path=path,
+                headers=_safe_log_headers(headers),
+                payload=redacted_req,
             )
         request_body = json.dumps(request_payload, separators=(",", ":"), ensure_ascii=False)
         attempts = _TRANSIENT_RETRY_ATTEMPTS if retry else 1
+        body: Any = None
+        status = 0
         for attempt in range(1, attempts + 1):
             try:
-                async with self._session.post(
-                    url,
-                    data=request_body,
-                    headers=headers,
-                    timeout=30,
-                ) as resp:
+                if method.upper() == "GET":
+                    ctx = (
+                        self._session.get(url, params=query, headers=headers, timeout=30)
+                        if query is not None
+                        else self._session.get(url, headers=headers, timeout=30)
+                    )
+                elif query is not None:
+                    ctx = self._session.post(url, data=request_body, params=query, headers=headers, timeout=30)
+                else:
+                    ctx = self._session.post(url, data=request_body, headers=headers, timeout=30)
+                async with ctx as resp:
                     status = resp.status
                     resp.raise_for_status()
-                    body = await resp.json(content_type=None)
+                    try:
+                        body = await resp.json(content_type=None)
+                    except (ValueError, TypeError) as err:
+                        raise DeepalApiError(f"Non-JSON response for {path}: {type(err).__name__}") from err
                 break
             except ClientResponseError as err:
                 if self.enable_api_logging:
@@ -1080,9 +1844,8 @@ class DeepalClient:
                         time.monotonic() - started_at,
                         type(err).__name__,
                     )
-                if err.status in (401, 403):
-                    raise DeepalAuthError(f"Deepal auth failed: HTTP {err.status}") from err
-                raise DeepalApiError(f"Deepal HTTP error {err.status} for {path}") from err
+                    self._capture("http_error", path=path, status=err.status, error=type(err).__name__)
+                raise _exception_for_http_error(err.status, err.headers, path) from err
             except (ClientError, TimeoutError) as err:
                 if self.enable_api_logging:
                     _LOGGER.warning(
@@ -1092,25 +1855,28 @@ class DeepalClient:
                         time.monotonic() - started_at,
                         type(err).__name__,
                     )
+                    self._capture("request_error", path=path, attempt=attempt, error=type(err).__name__)
                 if attempt >= attempts:
                     raise DeepalApiError(f"Deepal request failed for {path}: {err}") from err
                 await asyncio.sleep(_TRANSIENT_RETRY_DELAY)
 
         if self.enable_api_logging:
+            redacted_body = _redact_for_log(_without_serial(path, body))
             _LOGGER.warning(
                 "Deepal API debug response path=%s status=%s elapsed=%.3fs body=%s",
                 path,
                 status,
                 time.monotonic() - started_at,
-                _redact_for_log(body),
+                redacted_body,
             )
+            self._capture("response", path=path, status=status, body=redacted_body)
 
         if not isinstance(body, dict):
             raise DeepalApiError(f"Unexpected Deepal response for {path}: {type(body).__name__}")
         if body.get("success") is False:
             code = body.get("code")
             msg = body.get("msg")
-            if str(code) == "CAC_1_1_01_033":
+            if str(code) in RATE_LIMIT_CODES:
                 raise DeepalRateLimitError(f"Deepal rate limit: {code} {msg}")
             if path.endswith("/serial-no/get") and str(code) == "COMMON_1_1_01_001":
                 raise DeepalCommandAuthError(
@@ -1122,32 +1888,101 @@ class DeepalClient:
                 or str(code) == "APP_1_1_02_004"
                 or str(code) == "APP_1_1_02_005"
             ):
+                if (
+                    allow_token_refresh
+                    and include_auth
+                    and str(code) in ("APP_1_1_02_004", "APP_1_1_02_005")
+                    and self.tokens.refresh_token
+                    and await self._refresh_bearer_token(stale_access_token)
+                ):
+                    return await self._post(
+                        path,
+                        payload,
+                        include_auth=include_auth,
+                        base_url=base_url,
+                        tsp_token=tsp_token,
+                        retry=retry,
+                        method=method,
+                        query=query,
+                        header_overrides=header_overrides,
+                        return_body=return_body,
+                        allow_token_refresh=False,
+                    )
                 raise DeepalAuthError(f"Deepal auth failed: {code} {msg}")
+            if _session_invalid_message(msg) and base_url == self.ca_base_url:
+                raise DeepalSessionInvalidated(f"Deepal API error for {path}: {code} {msg}")
             raise DeepalApiError(f"Deepal API error for {path}: {code} {msg}")
-        return body.get("data")
+        return body if return_body else body.get("data")
+
+    def _ca_tsp_tokens(self) -> dict[str, str]:
+        """Candidate tokens for the CA gateway's X-Tsp-User-Token header.
+
+        Accounts differ: some accept ``cacToken``, others the access-token half,
+        and some (e.g. AU) require the full login token as stored.
+        """
+        full = (self.tokens.access_token or "").strip()
+        access = full.removeprefix("Bearer ").partition("|")[0].strip()
+        tokens: dict[str, str] = {}
+        for kind, token in (("cac", self.cac_token), ("access", access), ("full", full)):
+            if token and token not in tokens.values():
+                tokens[kind] = token
+        return tokens
 
     async def _post_ca(self, path: str, payload: dict[str, Any] | None = None) -> Any:
-        """POST to the CA gateway used by S05 MQTT setup endpoints.
-
-        Accounts differ in which token the gateway accepts as the TSP user token,
-        so fall back to the cacToken once and remember whichever works.
-        """
-        try:
-            return await self._post(path, payload, base_url=CA_BASE_URL, tsp_token=self._ca_tsp_token)
-        except DeepalApiError as err:
-            if self._ca_tsp_token or not self.cac_token or "APIGW_" not in str(err):
+        """POST to the regional CA gateway, trying candidate user tokens on APIGW_ errors."""
+        tokens = self._ca_tsp_tokens()
+        ordered = sorted(tokens.items(), key=lambda item: item[0] != (self.ca_token_kind or "access"))
+        if not ordered:
+            return await self._post(path, payload, base_url=self.ca_base_url)
+        for index, (kind, token) in enumerate(ordered):
+            try:
+                data = await self._post(
+                    path,
+                    payload,
+                    base_url=self.ca_base_url,
+                    header_overrides={"X-Tsp-User-Token": token, "X-VCS-User-Token": token},
+                )
+            except DeepalAuthError:
                 raise
-            data = await self._post(path, payload, base_url=CA_BASE_URL, tsp_token=self.cac_token)
-            self._ca_tsp_token = self.cac_token
+            except DeepalApiError as err:
+                if "APIGW_" not in str(err) or index == len(ordered) - 1:
+                    raise
+                continue
+            self._ca_tsp_token = token
+            if kind != self.ca_token_kind:
+                self.ca_token_kind = kind
+                if self.on_ca_token_kind is not None:
+                    self.on_ca_token_kind(kind)
             return data
+        raise DeepalApiError("No token is available for the CA gateway")
+
+    async def _refresh_bearer_token(self, stale_access_token: str | None) -> bool:
+        """Refresh the bearer token once outside the coordinator poll."""
+        if (self.tokens.access_token or "") != (stale_access_token or ""):
+            return True
+        try:
+            await self.refresh_tokens()
+        except DeepalApiError:
+            return False
+        if self.on_tokens_refreshed is not None:
+            self.on_tokens_refreshed()
+        return True
 
     async def refresh_tokens(self) -> DeepalTokens:
-        """Refresh the bearer token using the captured app endpoint."""
+        """Refresh the bearer token using a single-flight lock."""
+        before = self.tokens.access_token
+        async with self._token_refresh_lock:
+            if self.tokens.access_token != before:
+                return self.tokens
+            return await self._refresh_tokens_locked()
+
+    async def _refresh_tokens_locked(self) -> DeepalTokens:
         if not self.tokens.refresh_token:
             raise DeepalAuthError("No refresh token is available")
         data = await self._post(
             "/intl-app-gw/intl-app-auth/api/auth/refresh-token",
             {"refreshToken": self.tokens.refresh_token},
+            allow_token_refresh=False,
         )
         if not isinstance(data, dict) or not data.get("token"):
             raise DeepalAuthError("Refresh response did not include a token")
@@ -1282,11 +2117,120 @@ class DeepalClient:
                 "window": "1",
                 "tire": "1",
                 "vehicleStatus": "1",
+                "fuel": "1",
             },
             "vehicleId": vehicle_id,
         }
         data = await self._post("/intl-app-gw/intl-app-car-condition/api/vehicle/condition", payload)
+        data = data if isinstance(data, dict) else {}
+        fuel = _rest_fuel(data.get("fuel"))
+        if fuel:
+            data["fuel"] = fuel
+        _s05_rest_waiting_for_schedule(data)
+        hvac = data.get("hvac")
+        if isinstance(hvac, dict) and _as_float(hvac.get("insideTemp")) == S05_NO_CABIN_TEMP_C * 10:
+            hvac["insideTemp"] = None
+        return data
+
+    async def _probe_app_apigw(
+        self,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        method: str = "POST",
+        query: dict[str, Any] | None = None,
+    ) -> Any:
+        """Call a read-only ``/app-apigw`` user service on the regional SDA host."""
+        base = getattr(self, "sda_base_url", None)
+        if not base:
+            raise DeepalApiError("No SDA host configured for the app-apigw user services")
+        token = (self._headers().get("authorization") or "").removeprefix("Bearer ").strip()
+        overrides = {"Accept-Encoding": "identity"}
+        if token:
+            overrides["X-Tsp-User-Token"] = token
+        return await self._post(
+            path,
+            payload,
+            base_url=base,
+            method=method,
+            query=query,
+            header_overrides=overrides,
+        )
+
+    async def ota_current_version(self, vehicle_id: str) -> str | None:
+        """Fetch the car's currently installed firmware version string."""
+        data = await self._post(
+            "/intl-app-gw/intl-app-user/api/ota/current-version",
+            {"vehicleId": int(vehicle_id)},
+        )
+        return data.get("prettyVersion") if isinstance(data, dict) else None
+
+    async def ota_status(self, vehicle_id: str) -> dict[str, Any]:
+        """Fetch OTA firmware upgrade status."""
+        data = await self._post(
+            "/intl-app-gw/intl-app-user/api/ota/get-upgrade-status",
+            {"vehicleId": int(vehicle_id)},
+        )
         return data if isinstance(data, dict) else {}
+
+    async def ota_vota(self, vin: str | None) -> dict[str, Any]:
+        """Fetch read-only 2.0 vota OTA firmware details by VIN."""
+        if not vin:
+            raise DeepalApiError("No VIN available for the vota OTA service")
+        base = "/app-apigw/ota-service/api/vota/v1/firmware/changan"
+        out: dict[str, Any] = {}
+        failures = 0
+        answers = await asyncio.gather(
+            *(self._probe_app_apigw(f"{base}/{leaf}", method="GET", query={"vin": vin}) for leaf in VOTA_READS.values()),
+            return_exceptions=True,
+        )
+        for name, answer in zip(VOTA_READS, answers, strict=True):
+            if isinstance(answer, DeepalApiError):
+                failures += 1
+            elif isinstance(answer, BaseException):
+                raise answer
+            else:
+                out[name] = answer
+        if failures == len(VOTA_READS):
+            raise DeepalApiError("vota OTA service returned no data")
+        return out
+
+    async def sda_condition(self, vehicle_id: str) -> dict[str, Any]:
+        """Fetch the condition of an E07 SDA-MQTT vehicle over REST (read-only)."""
+        token = (self._headers().get("authorization") or "").removeprefix("Bearer ").strip()
+        overrides = {"Accept-Encoding": "identity"}
+        if token:
+            overrides["X-Tsp-User-Token"] = token
+        last_error: DeepalApiError | None = None
+        for key in ("car_id", "carId", "vehicleId"):
+            try:
+                body = await self._post(
+                    SDA_CONDITION_PATH,
+                    base_url=self.sda_base_url,
+                    method="GET",
+                    query={key: vehicle_id},
+                    header_overrides=overrides,
+                    return_body=True,
+                )
+            except DeepalAuthError:
+                raise
+            except DeepalApiError as err:
+                last_error = err
+                continue
+            params = _sda_params_from_body(body)
+            if params:
+                condition = _sda_condition_from_params(params)
+                last = self._sda_last_change
+                if last is not None and last[0] == params:
+                    condition["lastUpdatedAt"] = last[1]
+                else:
+                    self._sda_last_change = (dict(params), condition["lastUpdatedAt"])
+                return condition
+            last_error = DeepalApiError(
+                "SDA condition response had no recognised signals; "
+                f"top-level keys: {sorted(body) if isinstance(body, dict) else type(body).__name__}"
+            )
+        raise last_error or DeepalApiError("SDA condition did not return vehicle condition")
 
     async def s05_mqtt_condition(self, vehicle_id: str) -> dict[str, Any]:
         """Fetch and decrypt S05 condition data from the MQTT telemetry path.
@@ -1323,29 +2267,84 @@ class DeepalClient:
             raise DeepalApiError("S05 MQTT telemetry did not return vehicle condition")
         return condition
 
-    async def _s05_mqtt_config(self, vehicle_id: str) -> dict[str, Any]:
-        data = await self._post_ca(
-            "/user-apigw/vot-connect-conf-center/api/device/getConnConf",
-            {
-                "deviceId": self.device_id,
-                "carId": vehicle_id,
-                "deviceType": 1,
-                "confTimestamp": 0,
-                "deviceTimestamp": str(int(time.time() * 1000)),
-            },
-        )
+    async def _s05_mqtt_config(self, vehicle_id: str, *, force: bool = False) -> dict[str, Any]:
+        cached = self._mqtt_config_cache.get(vehicle_id)
+        if not force and cached is not None and time.monotonic() < cached[1]:
+            return cached[0]
+        self._mqtt_config_cache.pop(vehicle_id, None)
+        payload = {
+            "deviceId": self.device_id,
+            "carId": vehicle_id,
+            "deviceType": 1,
+            "confTimestamp": 0,
+            "deviceTimestamp": str(int(time.time() * 1000)),
+        }
+        try:
+            data = await self._post_ca(
+                "/user-apigw/vot-connect-conf-center/api/device/getConnConf",
+                payload,
+            )
+        except (DeepalRateLimitError, DeepalAuthError):
+            raise
+        except DeepalApiError as err:
+            data = await self._mqtt_config_alternate(payload, err)
         if not isinstance(data, dict):
             raise DeepalApiError("Unexpected S05 MQTT config response")
+        self._mqtt_config_cache[vehicle_id] = (data, time.monotonic() + MQTT_CONFIG_TTL)
         return data
 
-    async def _s05_mqtt_token(self) -> str:
-        data = await self._post_ca(
-            "/user-apigw/vot-connect-auth-center/api/auth/getAuthTokenByUserId",
-            {"userId": self.user_id},
-        )
+    async def _mqtt_config_alternate(self, payload: dict[str, Any], original: DeepalApiError) -> Any:
+        """Try the app's alternate connection-config route; re-raise original on failure."""
+        try:
+            data = await self._post_ca(
+                "/user-apigw/vot-connect-conf-center/api/device/appGetCarConfFunc",
+                payload,
+            )
+        except (DeepalRateLimitError, DeepalAuthError):
+            raise
+        except DeepalApiError:
+            raise original from None
+        if not isinstance(data, dict) or "mqttConnectionInfos" not in data:
+            raise original
+        _LOGGER.warning("getConnConf failed (%s); using the app's alternate configuration route", original)
+        return data
+
+    async def _s05_mqtt_token(self, *, force: bool = False) -> str:
+        cached = self._mqtt_token_cache
+        if not force and cached is not None and time.monotonic() < cached[1]:
+            return cached[0]
+        self._mqtt_token_cache = None
+        payload = {"userId": self.user_id}
+        try:
+            data = await self._post_ca(
+                "/user-apigw/vot-connect-auth-center/api/auth/getAuthTokenByUserId",
+                payload,
+            )
+        except (DeepalRateLimitError, DeepalAuthError):
+            raise
+        except DeepalApiError as err:
+            data = await self._mqtt_token_alternate(payload, err)
         if not isinstance(data, dict) or not data.get("authToken"):
             raise DeepalApiError("S05 MQTT auth response did not include authToken")
-        return str(data["authToken"])
+        token = str(data["authToken"])
+        self._mqtt_token_cache = (token, time.monotonic() + MQTT_TOKEN_TTL)
+        return token
+
+    async def _mqtt_token_alternate(self, payload: dict[str, Any], original: DeepalApiError) -> Any:
+        """Try the app's alternate MQTT token route; re-raise original on failure."""
+        try:
+            data = await self._post_ca(
+                "/app-apigw/vot-auth/api/token/getAuthTokenByUserId",
+                payload,
+            )
+        except (DeepalRateLimitError, DeepalAuthError):
+            raise
+        except DeepalApiError:
+            raise original from None
+        if not isinstance(data, dict) or not data.get("authToken"):
+            raise original
+        _LOGGER.warning("getAuthTokenByUserId failed (%s); using the app's alternate token route", original)
+        return data
 
     async def s05_control_doors(self, *, vehicle_id: str, open_value: bool) -> str:
         """Lock or unlock an MQTT-backed vehicle."""
@@ -1396,7 +2395,7 @@ class DeepalClient:
                 service_code="AC",
                 method="Cnr_DrACTemp",
                 params={
-                    "ACTempSet": float(target_temp_c),
+                    "ACTempSet": clamp_ac_temperature(target_temp_c),
                     "SetTime": _S05_REMOTE_RUN_MINUTES,
                 },
             )
@@ -1661,10 +2660,15 @@ class DeepalClient:
                 first, body = await asyncio.wait_for(_mqtt_read_packet(reader), timeout=max(1, deadline - time.monotonic()))
                 if first >> 4 != 3:
                     continue
-                topic, payload, packet_id = _mqtt_parse_publish(first, body)
+                topic, payload, packet_id = _mqtt_try_parse_publish(first, body) or (None, None, None)
+                if topic is None or payload is None:
+                    continue
                 if packet_id is not None:
                     writer.write(bytes([0x40, 0x02]) + struct.pack("!H", packet_id))
                     await writer.drain()
+                model_code = _mqtt_model_code(payload)
+                if model_code:
+                    self.last_mqtt_model_code = model_code
 
                 if not secret_key:
                     secret_key = self._s05_secret_from_payload(payload)
@@ -1792,26 +2796,38 @@ class DeepalClient:
         }
 
     @staticmethod
-    def _s05_condition_params_from_payload(payload: dict[str, Any], secret_key: str) -> dict[str, Any]:
+    def _s05_condition_params_from_payload(payload: dict[str, Any], secret_key: str | None) -> dict[str, Any]:
         req_id = payload.get("r")
         if not isinstance(req_id, str):
             return {}
         params: dict[str, Any] = {}
+        accepted = (
+            None,
+            "car_condition",
+            "BDC_Service",
+            "BMS_Service",
+            "OBC_Service",
+            "THU_Service",
+            "troubleDiagonotics",
+        )
         for field in ("rs", "sers"):
-            encrypted = payload.get(field)
-            if not isinstance(encrypted, str) or not encrypted:
-                continue
-            try:
-                items = _s05_aes_decrypt(encrypted, secret_key, req_id)
-            except (ValueError, json.JSONDecodeError, gzip.BadGzipFile) as err:
-                _LOGGER.debug("Failed to decrypt S05 MQTT %s payload (%s)", field, type(err).__name__)
+            raw = payload.get(field)
+            if isinstance(raw, list):
+                items = raw
+            elif isinstance(raw, str) and raw and secret_key:
+                try:
+                    items = _s05_aes_decrypt(raw, secret_key, req_id)
+                except (ValueError, json.JSONDecodeError, gzip.BadGzipFile) as err:
+                    _LOGGER.debug("Failed to decrypt S05 MQTT %s payload (%s)", field, type(err).__name__)
+                    continue
+            else:
                 continue
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 service_code = item.get("service_code")
                 item_params = item.get("params")
-                if service_code in (None, "car_condition", "BDC_Service", "BMS_Service", "OBC_Service", "THU_Service") and isinstance(item_params, dict):
+                if service_code in accepted and isinstance(item_params, dict):
                     params.update(item_params)
         return params
 
@@ -1943,7 +2959,7 @@ class DeepalClient:
                 "command": "air",
                 "enabled": enabled,
                 "runTime": run_time,
-                "targetTemp": int(round(target_temp_c * 10)),
+                "targetTemp": int(round(clamp_ac_temperature(target_temp_c) * 10)),
                 "windMode": wind_mode,
             },
             sign_omit_keys={"command", "rcToken"},

@@ -2,21 +2,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import math
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfTemperature, UnitOfVolume
+from homeassistant.const import (
+    MATCH_ALL,
+    PERCENTAGE,
+    UnitOfElectricPotential,
+    UnitOfLength,
+    UnitOfPower,
+    UnitOfTemperature,
+    UnitOfVolume,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
-from .api import cabin_humidity_percent, normalize_condition_fuel, remaining_charge_minutes
+from .api import _as_float, _as_int, cabin_humidity_percent, normalize_condition_fuel, remaining_charge_minutes
+from .const import short_firmware_version
 from .coordinator import DeepalDataUpdateCoordinator
 from .entity import DeepalEntity
+
+_FINISH_TIME_STEP_SECONDS = 180
+_CHARGING_TYPES = ("none", "ac", "dc")
 
 
 def _path_value(data: dict[str, Any], path: tuple[str | int, ...]) -> Any:
@@ -63,12 +77,107 @@ def _format_hhmm(value: Any) -> str | None:
     return f"{raw[:2]}:{raw[2:]}"
 
 
+def _format_duration_hhmm(minutes: int | float | None) -> str | None:
+    if minutes is None or minutes < 0:
+        return None
+    total = int(round(minutes))
+    hours, mins = divmod(total, 60)
+    return f"{hours}:{mins:02d}"
+
+
+def _pack_power_watts(condition: dict[str, Any]) -> float | None:
+    charge = condition.get("charge") or {}
+    voltage = _as_float(charge.get("totalVoltage"))
+    current = _as_float(charge.get("totalCurrent"))
+    if voltage is None or current is None or voltage <= 0 or current == -400.0:
+        return None
+    return round(voltage * current, 1)
+
+
+def _charging_power_watts(condition: dict[str, Any]) -> float | None:
+    charge = condition.get("charge") or {}
+    if _as_int(charge.get("chargeStatus")) not in (6,) and not (
+        "rawS05" in condition and _as_int(charge.get("chargeStatus")) not in (None, 0)
+    ):
+        return None
+    watts = _pack_power_watts(condition)
+    if watts is None or watts <= 0:
+        return None
+    return watts
+
+
+def _battery_power_kw(condition: dict[str, Any]) -> float | None:
+    watts = _pack_power_watts(condition)
+    if watts is None:
+        return None
+    return round(watts / 1000.0, 2)
+
+
+def _charging_type(condition: dict[str, Any]) -> str | None:
+    charge = condition.get("charge") or {}
+    dc_gun = _as_int(charge.get("dcChargeGunConnectStatus"))
+    ac_conn = _as_int(charge.get("chargeConStatus"))
+    status = _as_int(charge.get("chargeStatus"))
+    if dc_gun is None and ac_conn is None and status is None:
+        return None
+    if dc_gun == 0:
+        return "dc"
+    if ac_conn not in (None, 0, 1):
+        return "ac"
+    return "none"
+
+
+def _lowest_tire_pressure(condition: dict[str, Any]) -> float | None:
+    tire = condition.get("tire") or {}
+    pressures: list[float] = []
+    for wheel in ("leftFront", "rightFront", "leftBack", "rightBack"):
+        value = _as_float(_path_value(tire, (wheel, "pressure")))
+        if value is not None and value > 0:
+            pressures.append(value)
+    return min(pressures) if pressures else None
+
+
+def _charge_minutes_from_condition(condition: dict[str, Any]) -> int | float | None:
+    charge = condition.get("charge") or {}
+    return remaining_charge_minutes(
+        charge.get("remainChargeTime"),
+        actively_charging=charge.get("chargeStatus") not in (None, 0),
+    )
+
+
+def _charge_finish_time(condition: dict[str, Any], *, now: datetime | None = None) -> datetime | None:
+    minutes = _charge_minutes_from_condition(condition)
+    if minutes is None or minutes <= 0:
+        return None
+    anchor = now if now is not None else datetime.now(UTC)
+    target = anchor + timedelta(minutes=float(minutes))
+    stepped = round(target.timestamp() / _FINISH_TIME_STEP_SECONDS) * _FINISH_TIME_STEP_SECONDS
+    return datetime.fromtimestamp(stepped, UTC)
+
+
+def _ota_status_summary(data: dict[str, Any]) -> str | None:
+    vota = data.get("ota_vota") or {}
+    upgrade = vota.get("upgrade_status") or {}
+    state = upgrade.get("state")
+    if isinstance(state, str) and state:
+        return state
+    ota = data.get("ota") or {}
+    if isinstance(ota, dict) and ota:
+        for key in ("statusName", "upgradeStatus", "state", "status"):
+            val = ota.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    fw = short_firmware_version(data.get("firmware_version"))
+    return fw
+
+
 @dataclass(frozen=True, kw_only=True)
 class DeepalSensorDescription(SensorEntityDescription):
-    path: tuple[str | int, ...]
+    path: tuple[str | int, ...] = ()
     divide_by: float | None = None
     timestamp_ms: bool = False
     options: list[str] | None = None
+    value_fn: Callable[[dict[str, Any]], Any] | None = None
 
 
 SENSOR_NAMES = {
@@ -109,6 +218,20 @@ SENSOR_NAMES = {
     "epb_status": "Electronic parking brake status",
     "vehicle_image_url": "Vehicle image URL",
     "refresh_failure_count": "Refresh failure count",
+    # Additive data-gated sensors
+    "charging_power": "Charging power",
+    "battery_power": "Battery power",
+    "cabin_fan_level": "Cabin fan level",
+    "charging_type": "Charging type",
+    "tire_lowest_pressure": "Lowest tire pressure",
+    "remaining_charge_time_hhmm": "Remaining charge time (HH:MM)",
+    "charge_finish_time": "Estimated charge finish time",
+    "ota_status": "OTA status",
+    "trip_mileage": "Trip mileage",
+    "mileage_yesterday": "Mileage yesterday",
+    "insulate_resistance": "Insulation resistance",
+    "sunroof_position": "Sunroof position",
+    "battery_voltage": "Battery voltage",
 }
 
 
@@ -375,6 +498,96 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
     ),
 )
 
+# Additive sensors added only once the vehicle actually reports a value for them.
+DATA_GATED_SENSORS: tuple[DeepalSensorDescription, ...] = (
+    DeepalSensorDescription(
+        key="charging_power",
+        translation_key="charging_power",
+        native_unit_of_measurement=UnitOfPower.WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=_charging_power_watts,
+    ),
+    DeepalSensorDescription(
+        key="battery_power",
+        translation_key="battery_power",
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=_battery_power_kw,
+    ),
+    DeepalSensorDescription(
+        key="battery_voltage",
+        translation_key="battery_voltage",
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        path=("charge", "totalVoltage"),
+    ),
+    DeepalSensorDescription(
+        key="cabin_fan_level",
+        translation_key="cabin_fan_level",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        path=("hvac", "blowerLevel"),
+    ),
+    DeepalSensorDescription(
+        key="charging_type",
+        translation_key="charging_type",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(_CHARGING_TYPES),
+        value_fn=_charging_type,
+    ),
+    DeepalSensorDescription(
+        key="tire_lowest_pressure",
+        translation_key="tire_lowest_pressure",
+        native_unit_of_measurement="kPa",
+        device_class=SensorDeviceClass.PRESSURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=_lowest_tire_pressure,
+    ),
+    DeepalSensorDescription(
+        key="remaining_charge_time_hhmm",
+        translation_key="remaining_charge_time_hhmm",
+        value_fn=lambda data: _format_duration_hhmm(_charge_minutes_from_condition(data)),
+    ),
+    DeepalSensorDescription(
+        key="charge_finish_time",
+        translation_key="charge_finish_time",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=_charge_finish_time,
+    ),
+    DeepalSensorDescription(
+        key="trip_mileage",
+        translation_key="trip_mileage",
+        native_unit_of_measurement=UnitOfLength.KILOMETERS,
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.MEASUREMENT,
+        path=("vehicleStatus", "tripMileage"),
+    ),
+    DeepalSensorDescription(
+        key="mileage_yesterday",
+        translation_key="mileage_yesterday",
+        native_unit_of_measurement=UnitOfLength.KILOMETERS,
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.MEASUREMENT,
+        path=("vehicleStatus", "mileageYesterday"),
+    ),
+    DeepalSensorDescription(
+        key="insulate_resistance",
+        translation_key="insulate_resistance",
+        native_unit_of_measurement="kOhm",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.MEASUREMENT,
+        path=("charge", "insulateResistance"),
+    ),
+    DeepalSensorDescription(
+        key="sunroof_position",
+        translation_key="sunroof_position",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        path=("window", "sunroof"),
+    ),
+)
 
 _FUEL_SENSOR_FIELDS = {
     "fuel_level": "levelPercent",
@@ -420,41 +633,63 @@ def _is_dc_current_sentinel(value: Any) -> bool:
     return float(value) == -400.0
 
 
+def _gated_sensor_has_data(condition: dict[str, Any], description: DeepalSensorDescription) -> bool:
+    if description.value_fn is not None:
+        return description.value_fn(condition) is not None
+    value = _path_value(condition, description.path)
+    return value is not None
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
-    added_fuel: set[str] = set()
+    added_dynamic: set[str] = set()
 
-    def _new_fuel_entities() -> list[DeepalSensor]:
+    def _new_dynamic_entities() -> list[SensorEntity]:
+        data = coordinator.data or {}
         condition = _condition_from_coordinator(coordinator)
         normalize_condition_fuel(condition)
-        entities: list[DeepalSensor] = []
+        entities: list[SensorEntity] = []
         for description in SENSORS:
-            if description.key not in _FUEL_SENSOR_FIELDS or description.key in added_fuel:
+            if description.key not in _FUEL_SENSOR_FIELDS or description.key in added_dynamic:
                 continue
             if fuel_sensor_has_data(condition, description.key):
-                added_fuel.add(description.key)
+                added_dynamic.add(description.key)
                 entities.append(DeepalSensor(coordinator, description))
+        for description in DATA_GATED_SENSORS:
+            if description.key in added_dynamic:
+                continue
+            if _gated_sensor_has_data(condition, description):
+                added_dynamic.add(description.key)
+                entities.append(DeepalSensor(coordinator, description))
+        if "ota_status" not in added_dynamic and _ota_status_summary(data) is not None:
+            added_dynamic.add("ota_status")
+            entities.append(DeepalOtaStatusSensor(coordinator))
         return entities
 
-    async_add_entities(
-        [
-            *(
-                DeepalSensor(coordinator, description)
-                for description in SENSORS
-                if description.key not in _FUEL_SENSOR_FIELDS
-            ),
-            DeepalRawConditionSensor(coordinator),
-            *_new_fuel_entities(),
-        ]
-    )
+    base_entities: list[SensorEntity] = [
+        (
+            DeepalOdometerSensor(coordinator, description)
+            if description.key == "total_mileage"
+            else DeepalSensor(coordinator, description)
+        )
+        for description in SENSORS
+        if description.key not in _FUEL_SENSOR_FIELDS
+    ]
+    base_entities.append(DeepalRawConditionSensor(coordinator))
+    if getattr(coordinator, "vehicle_uses_mqtt", False) or getattr(coordinator, "vehicle_uses_tlv", False):
+        uses_tlv = getattr(coordinator, "vehicle_uses_tlv", False)
+        base_entities.append(DeepalRawPayloadSensor(coordinator, "mqtt_data", "Raw MQTT data", "rawMqtt" if uses_tlv else "rawS05"))
+    if getattr(coordinator, "vehicle_uses_sda", False):
+        base_entities.append(DeepalRawPayloadSensor(coordinator, "sda_data", "Raw SDA data", "rawSda"))
+    async_add_entities([*base_entities, *_new_dynamic_entities()])
 
     @callback
-    def _async_add_fuel_sensors() -> None:
-        entities = _new_fuel_entities()
+    def _async_add_dynamic_sensors() -> None:
+        entities = _new_dynamic_entities()
         if entities:
             async_add_entities(entities)
 
-    entry.async_on_unload(coordinator.async_add_listener(_async_add_fuel_sensors))
+    entry.async_on_unload(coordinator.async_add_listener(_async_add_dynamic_sensors))
 
 
 class DeepalSensor(DeepalEntity, SensorEntity):
@@ -471,6 +706,8 @@ class DeepalSensor(DeepalEntity, SensorEntity):
 
     @property
     def native_value(self) -> Any:
+        if self.entity_description.value_fn is not None:
+            return self.entity_description.value_fn(self.condition)
         if self.entity_description.key == "cabin_climate_mode":
             return _cabin_climate_mode_state(self.condition)
         if self.entity_description.key == "charge_schedule_start_time":
@@ -535,6 +772,55 @@ class DeepalSensor(DeepalEntity, SensorEntity):
         return None
 
 
+class DeepalOdometerSensor(DeepalSensor, RestoreEntity):
+    """Odometer sensor that retains the last recorded reading across restarts."""
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator, description: DeepalSensorDescription) -> None:
+        super().__init__(coordinator, description)
+        self._restored_value: float | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last_state := await self.async_get_last_state()) is not None:
+            parsed = _as_float(last_state.state)
+            if parsed is not None and parsed >= 0:
+                self._restored_value = parsed
+
+    @property
+    def native_value(self) -> Any:
+        current = super().native_value
+        if current is not None:
+            return current
+        return self._restored_value
+
+
+class DeepalOtaStatusSensor(DeepalEntity, SensorEntity):
+    """Diagnostic summary of the vehicle's OTA firmware state."""
+
+    _attr_translation_key = "ota_status"
+    _attr_name = SENSOR_NAMES["ota_status"]
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator) -> None:
+        super().__init__(coordinator, "ota_status")
+
+    @property
+    def native_value(self) -> str | None:
+        return _ota_status_summary(self.coordinator.data or {})
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data or {}
+        vota = data.get("ota_vota") or {}
+        current = vota.get("current_version") or {}
+        latest = (vota.get("latest_version") or {}).get("versionInfo") or {}
+        return {
+            "firmware_version": short_firmware_version(current.get("version") or data.get("firmware_version")),
+            "latest_version": short_firmware_version(latest.get("version")),
+            "upgrade_status": vota.get("upgrade_status"),
+        }
+
+
 class DeepalRawConditionSensor(DeepalEntity, SensorEntity):
     """Diagnostic sensor exposing the complete condition payload."""
 
@@ -543,6 +829,7 @@ class DeepalRawConditionSensor(DeepalEntity, SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_registry_enabled_default = False
+    _unrecorded_attributes = frozenset({MATCH_ALL})
 
     def __init__(self, coordinator: DeepalDataUpdateCoordinator) -> None:
         super().__init__(coordinator, "raw_condition")
@@ -554,6 +841,30 @@ class DeepalRawConditionSensor(DeepalEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return {"condition": self.condition}
+
+
+class DeepalRawPayloadSensor(DeepalEntity, SensorEntity):
+    """Disabled-by-default diagnostic sensor exposing raw MQTT or SDA signals."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_registry_enabled_default = False
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator, key: str, name: str, raw_key: str) -> None:
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._attr_name = name
+        self._raw_key = raw_key
+
+    @property
+    def native_value(self) -> datetime | None:
+        return _millis_to_datetime(self.condition.get("lastUpdatedAt"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        raw = self.condition.get(self._raw_key)
+        return {"signals": raw if isinstance(raw, dict) else {}}
 
 
 def _steering_wheel_heater_state(data: dict[str, Any]) -> str | None:

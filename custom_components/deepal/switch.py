@@ -22,6 +22,8 @@ from .entity import DeepalEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
+    if getattr(coordinator, "vehicle_uses_sda", False):
+        return
     entities: list[SwitchEntity] = [DeepalSteeringWheelHeatSwitch(coordinator)]
     # Front defrost is REST-only. Create it only when the car's feature list
     # offers a defrost control: an Australian S07 without that entry rejects

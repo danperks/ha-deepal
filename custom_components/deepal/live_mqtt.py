@@ -1,13 +1,16 @@
-"""Supervised live MQTT session for S05 vehicles.
+"""Supervised live MQTT session for S05 and S07 vehicles.
 
-The broker allows one connection per ``login_did`` (the MQTT client id). Sunek0's
-1.9.0 session is read-only and serves condition, wake, and report waits on that
-socket; their door commands are signed REST calls, so they never open a second
-client. This integration's S05 lock, window, and boot commands publish on MQTT
-with the same ``login_did``. While this session is healthy, polls reuse its
-merged snapshot. A command pauses the listener, waits until the socket is
-closed, runs the existing one-shot command exchange, then lets the listener
-reconnect.
+The broker allows one connection per ``login_did`` (the MQTT client id). On the
+S05 (``protocolType == MQTT``), this listener subscribes, sends the login and
+``properties/get/req`` frames, and decrypts pushed property updates. A command
+pauses the listener, waits until the socket is closed, runs the one-shot MQTT
+command exchange, then lets the listener reconnect.
+
+On the S07 (``protocolType == TLV``, ``tlv=True``), this listener is
+listen-only: it never sends ``properties/get/req``. S07 pushes plain JSON
+(``e=0``, ``z="unzip"``) on its own about every 30 s while awake; each push is
+mapped into a partial condition overlay via ``_tlv_condition_overlay`` so REST
+remains the baseline and live pushes only overwrite confirmed fields.
 
 Logs stay free of decrypted payloads, coordinates, tokens, and topic device ids.
 """
@@ -24,18 +27,28 @@ from .api import (
     DeepalApiError,
     DeepalAuthError,
     DeepalClient,
+    DeepalRateLimitError,
+    DeepalSessionInvalidated,
+    _KEEPALIVE_KEYS,
     _mqtt_connect_packet,
-    _mqtt_parse_publish,
+    _mqtt_model_code,
     _mqtt_publish_packet,
     _mqtt_read_packet,
     _mqtt_subscribe_packet,
+    _mqtt_try_parse_publish,
     _s05_condition_from_params,
+    _tlv_condition_overlay,
+    drop_parked_current,
+    drop_stale_warning_lights,
 )
 from .const import (
+    LIVE_VALUES_STALE_SECONDS,
     MQTT_LIVE_BACKOFF_SECONDS,
     MQTT_LIVE_COALESCE_SECONDS,
     MQTT_LIVE_KEEPALIVE_SECONDS,
+    MQTT_LIVE_SILENCE_LIMIT,
 )
+from .mqtt_packets import _MqttPacketReader
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +61,7 @@ def _puback(packet_id: int) -> bytes:
 
 
 class S05LiveMqttSession:
-    """One long-lived MQTT reader for a single ``protocolType == MQTT`` vehicle."""
+    """One long-lived MQTT reader for a single S05 (``MQTT``) or S07 (``TLV``) vehicle."""
 
     def __init__(
         self,
@@ -61,6 +74,11 @@ class S05LiveMqttSession:
         coalesce_seconds: float = MQTT_LIVE_COALESCE_SECONDS,
         backoff_seconds: Sequence[float] = MQTT_LIVE_BACKOFF_SECONDS,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        tlv: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_steady: Callable[[], None] | None = None,
+        session_duration: float | None = None,
+        silence_limit: float = MQTT_LIVE_SILENCE_LIMIT,
     ) -> None:
         self._client = client
         self._vehicle_id = vehicle_id
@@ -70,9 +88,17 @@ class S05LiveMqttSession:
         self._coalesce_seconds = max(0.0, float(coalesce_seconds))
         self._backoff = tuple(float(item) for item in backoff_seconds) or (5.0,)
         self._sleep = sleep
+        self._tlv = tlv
+        self._on_event = on_event
+        self._on_steady = on_steady
+        self._session_duration = session_duration
+        self._silence_limit = max(1.0, float(silence_limit))
         self.raw_params: dict[str, Any] = {}
         self._latest: dict[str, Any] | None = None
         self.healthy = False
+        self.last_push_at: float | None = None
+        self.last_error: str | None = None
+        self.connected_at: float | None = None
         self._pause_requested = False
         self._stop = asyncio.Event()
         self._resume_event = asyncio.Event()
@@ -86,8 +112,10 @@ class S05LiveMqttSession:
         self._backoff_index = 0
         self._saw_traffic = False
         self._last_tx = 0.0
+        self._last_rx = 0.0
         self._ping_sent_at = 0.0
         self._attached = False
+        self._force_refresh_material = False
 
     @property
     def pause_requested(self) -> bool:
@@ -95,7 +123,7 @@ class S05LiveMqttSession:
         return self._pause_requested
 
     def latest_condition(self) -> dict[str, Any] | None:
-        """Return the last merged condition, if a report has been applied."""
+        """Return the last merged condition (S05) or overlay (S07), if available."""
         return self._latest
 
     async def wait_for_condition(self, timeout: float) -> dict[str, Any] | None:
@@ -123,13 +151,7 @@ class S05LiveMqttSession:
             writer.close()
 
     async def yield_for_exclusive_connect(self) -> None:
-        """Close this session's socket and wait until ``login_did`` is free.
-
-        The caller must hold no MQTT socket yet. The cached snapshot is
-        dropped so a poll cannot republish pre-command state while this
-        socket is down. On failure the pause is cleared so the supervisor
-        can reconnect and request a fresh property set.
-        """
+        """Close this session's socket and wait until ``login_did`` is free."""
         self._pause_requested = True
         self._cancel_flush()
         self._latest = None
@@ -146,11 +168,11 @@ class S05LiveMqttSession:
                     return
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    raise DeepalApiError("S05 live MQTT session did not release the broker in time")
+                    raise DeepalApiError("Live MQTT session did not release the broker in time")
                 try:
                     await asyncio.wait_for(self._client.mqtt_socket_idle.wait(), timeout=remaining)
                 except TimeoutError as err:
-                    raise DeepalApiError("S05 live MQTT session did not release the broker in time") from err
+                    raise DeepalApiError("Live MQTT session did not release the broker in time") from err
         except BaseException:
             self._pause_requested = False
             self._resume_event.set()
@@ -176,10 +198,35 @@ class S05LiveMqttSession:
                     outcome = await self._connect_and_stream()
                 except asyncio.CancelledError:
                     raise
+                except DeepalRateLimitError as err:
+                    outcome = "rate_limit"
+                    self.last_error = f"rate_limit: {err}"
+                    wait = max(60.0, min(3600.0, float(err.retry_after or 300.0)))
+                    _LOGGER.warning("Deepal live MQTT rate-limited; retrying in %.0fs", wait)
+                    await self._interruptible_sleep(wait)
+                    continue
+                except DeepalSessionInvalidated as err:
+                    outcome = "session_invalidated"
+                    self.last_error = f"session_invalidated: {type(err).__name__}"
+                    self._force_refresh_material = True
+                    self._client._invalidate_mqtt_caches()
+                    _LOGGER.warning("Deepal live MQTT session rejected by gateway (%s)", type(err).__name__)
                 except Exception as err:
                     outcome = "error"
+                    self.last_error = f"{type(err).__name__}: {err}"
+                    self._force_refresh_material = True
+                    self._client._invalidate_mqtt_caches()
                     _LOGGER.warning("Deepal live MQTT session failed (%s)", type(err).__name__)
                 if self._stop.is_set() or outcome in ("paused", "skipped") or self._pause_requested:
+                    continue
+                if outcome == "rollover":
+                    self._backoff_index = 0
+                    self._saw_traffic = False
+                    if self._on_steady is not None:
+                        try:
+                            self._on_steady()
+                        except Exception:
+                            pass
                     continue
                 delay = self._take_delay(reset=self._saw_traffic)
                 self._saw_traffic = False
@@ -187,6 +234,7 @@ class S05LiveMqttSession:
                 await self._interruptible_sleep(delay)
         finally:
             self.healthy = False
+            self.connected_at = None
             self._healthy_event.clear()
             await self._stop_keepalive()
             await self._close_writer()
@@ -212,7 +260,12 @@ class S05LiveMqttSession:
 
     async def _interruptible_sleep(self, delay: float) -> None:
         if self._sleep is not None:
-            waiter = asyncio.create_task(self._sleep(delay))
+            sleep_fn = self._sleep
+
+            async def _run_sleep() -> None:
+                await sleep_fn(delay)
+
+            waiter = asyncio.create_task(_run_sleep())
             waker = asyncio.create_task(self._wake.wait())
             _done, pending = await asyncio.wait({waiter, waker}, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
@@ -225,14 +278,18 @@ class S05LiveMqttSession:
             return
         self._wake.clear()
 
-    async def _fetch_material(self) -> tuple[dict[str, Any], str]:
+    async def _fetch_material(self, *, force: bool = False) -> tuple[dict[str, Any], str]:
+        if force:
+            self._client._invalidate_mqtt_caches()
         config = await self._client._s05_mqtt_config(self._vehicle_id)
         token = await self._client._s05_mqtt_token()
         return config, token
 
     async def _bootstrap(self) -> tuple[dict[str, Any], str]:
+        force = self._force_refresh_material
+        self._force_refresh_material = False
         try:
-            return await self._fetch_material()
+            return await self._fetch_material(force=force)
         except DeepalAuthError:
             if self._refresh_auth is None:
                 raise
@@ -244,7 +301,7 @@ class S05LiveMqttSession:
                 raise
             if not refreshed:
                 raise
-            return await self._fetch_material()
+            return await self._fetch_material(force=True)
 
     async def _connect_and_stream(self) -> str:
         if self._stop.is_set() or self._pause_requested:
@@ -252,7 +309,7 @@ class S05LiveMqttSession:
         config, token = await self._bootstrap()
         if self._stop.is_set() or self._pause_requested:
             return "skipped"
-        plan = _connection_plan(config)
+        plan = _connection_plan(config, tlv=self._tlv)
         async with self._client.mqtt_transport_lock:
             if self._stop.is_set() or self._pause_requested or self._client.mqtt_socket_active:
                 return "skipped"
@@ -266,7 +323,11 @@ class S05LiveMqttSession:
                     await self._close_writer()
                     self._release_socket_flag()
                     return "paused" if self._pause_requested else "skipped"
+                now = time.monotonic()
                 self.healthy = True
+                self.connected_at = now
+                self._last_rx = now
+                self.last_error = None
                 self._healthy_event.set()
                 self._keepalive_task = asyncio.create_task(self._keepalive_loop(), name="deepal-live-mqtt-keepalive")
             except asyncio.CancelledError:
@@ -281,6 +342,7 @@ class S05LiveMqttSession:
             return await self._read_loop(reader, plan)
         finally:
             self.healthy = False
+            self.connected_at = None
             self._healthy_event.clear()
             await self._stop_keepalive()
             await self._close_writer()
@@ -304,7 +366,7 @@ class S05LiveMqttSession:
         first, body = await asyncio.wait_for(_mqtt_read_packet(reader), timeout=15)
         rc = body[1] if first == 0x20 and len(body) >= 2 else None
         if rc != 0:
-            raise DeepalApiError(f"S05 MQTT broker rejected connection: rc={rc}")
+            raise DeepalApiError(f"MQTT broker rejected connection: rc={rc}")
         topics = sorted(set(plan["topics"]))
         await self._write(_mqtt_subscribe_packet(1, topics))
         await asyncio.wait_for(_mqtt_read_packet(reader), timeout=15)
@@ -312,26 +374,48 @@ class S05LiveMqttSession:
 
     async def _read_loop(self, reader: asyncio.StreamReader, plan: dict[str, Any]) -> str:
         secret_key: str | None = None
-        while not self._stop.is_set():
-            if self._pause_requested:
-                return "paused"
-            try:
-                first, body = await _mqtt_read_packet(reader)
-            except asyncio.CancelledError:
-                raise
-            except (asyncio.IncompleteReadError, ConnectionError, OSError, TimeoutError):
-                if self._pause_requested or self._stop.is_set():
+        packet_reader = _MqttPacketReader(reader)
+        deadline = (
+            time.monotonic() + self._session_duration
+            if self._session_duration is not None and self._session_duration > 0
+            else None
+        )
+        try:
+            while not self._stop.is_set():
+                if self._pause_requested:
                     return "paused"
-                return "eof"
-            try:
-                secret_key = await self._handle_packet(first, body, plan, secret_key)
-            except asyncio.CancelledError:
-                raise
-            except (ConnectionError, OSError):
-                if self._pause_requested or self._stop.is_set():
-                    return "paused"
-                return "eof"
-        return "paused"
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    return "rollover"
+                if self._tlv and now - self._last_rx >= self._silence_limit:
+                    return "eof"
+                wait_seconds = 5.0
+                if deadline is not None:
+                    wait_seconds = max(0.05, min(wait_seconds, deadline - now))
+                if self._tlv:
+                    wait_seconds = max(0.05, min(wait_seconds, self._silence_limit - (now - self._last_rx)))
+                try:
+                    first, body = await packet_reader.read(wait_seconds)
+                except TimeoutError:
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                    if self._pause_requested or self._stop.is_set():
+                        return "paused"
+                    return "eof"
+                self._last_rx = time.monotonic()
+                try:
+                    secret_key = await self._handle_packet(first, body, plan, secret_key)
+                except asyncio.CancelledError:
+                    raise
+                except (ConnectionError, OSError):
+                    if self._pause_requested or self._stop.is_set():
+                        return "paused"
+                    return "eof"
+            return "paused"
+        finally:
+            packet_reader.close()
 
     async def _handle_packet(
         self,
@@ -350,35 +434,59 @@ class S05LiveMqttSession:
             return secret_key
         if packet_type != 3:
             return secret_key
-        try:
-            _topic, payload, packet_id = _mqtt_parse_publish(first, body)
-        except (ValueError, UnicodeError, KeyError):
+        parsed = _mqtt_try_parse_publish(first, body)
+        if parsed is None:
             return secret_key
+        topic, payload, packet_id = parsed
         if packet_id is not None:
             await self._write(_puback(packet_id))
-        if not isinstance(payload, dict):
+        model_code = _mqtt_model_code(payload)
+        if model_code:
+            self._client.last_mqtt_model_code = model_code
+        if topic.endswith("/server/event") and self._on_event is not None:
+            try:
+                self._on_event(payload)
+            except Exception as err:
+                _LOGGER.debug("Deepal live MQTT event callback failed (%s)", type(err).__name__)
             return secret_key
         if secret_key is None:
-            secret_key = DeepalClient._s05_secret_from_payload(payload)
-            if secret_key:
-                req_id = DeepalClient._s05_req_id(plan["device_did"])
-                await self._write(
-                    _mqtt_publish_packet(
-                        plan["properties_get"],
-                        DeepalClient._s05_condition_request_payload(
-                            plan["device_did"], plan["login_did"], secret_key, req_id
-                        ),
+            found_key = DeepalClient._s05_secret_from_payload(payload)
+            if found_key:
+                secret_key = found_key
+                if not self._tlv and plan.get("properties_get"):
+                    req_id = DeepalClient._s05_req_id(plan["device_did"])
+                    await self._write(
+                        _mqtt_publish_packet(
+                            plan["properties_get"],
+                            DeepalClient._s05_condition_request_payload(
+                                plan["device_did"], plan["login_did"], secret_key, req_id
+                            ),
+                        )
                     )
-                )
-            return secret_key
+                return secret_key
+            if not self._tlv:
+                return None
         params = DeepalClient._s05_condition_params_from_payload(payload, secret_key)
         if params:
+            if params.keys() <= _KEEPALIVE_KEYS:
+                return secret_key
             self._merge(params)
         return secret_key
 
     def _merge(self, params: dict[str, Any]) -> None:
         """Fold a partial property report onto the retained parameter map."""
+        now = time.monotonic()
+        if (
+            self._tlv
+            and self.last_push_at is not None
+            and now - self.last_push_at >= LIVE_VALUES_STALE_SECONDS
+        ):
+            self.raw_params.clear()
+        drop_stale_warning_lights(self.raw_params, params)
+        if self._tlv:
+            drop_parked_current(self.raw_params, params)
         self.raw_params.update(params)
+        self.last_push_at = now
         self._saw_traffic = True
         if self._flush_handle is not None:
             return
@@ -388,7 +496,13 @@ class S05LiveMqttSession:
         self._flush_handle = None
         if self._pause_requested or self._stop.is_set() or not self.raw_params:
             return
-        condition = _s05_condition_from_params(dict(self.raw_params))
+        condition = (
+            _tlv_condition_overlay(dict(self.raw_params))
+            if self._tlv
+            else _s05_condition_from_params(dict(self.raw_params))
+        )
+        if not condition:
+            return
         self._latest = condition
         self._condition_event.set()
         try:
@@ -453,8 +567,8 @@ class S05LiveMqttSession:
             return
 
 
-def _connection_plan(config: dict[str, Any]) -> dict[str, Any]:
-    """Pick the broker and the login plus property topics from ``getConnConf``."""
+def _connection_plan(config: dict[str, Any], *, tlv: bool = False) -> dict[str, Any]:
+    """Pick the broker and login/property/event topics from ``getConnConf``."""
     info = ((config.get("mqttConnectionInfos") or [None])[0]) or {}
     cluster = ((info.get("clusterInfos") or [None])[0]) or {}
     host = str(cluster.get("brokerUrl") or "").replace("ssl://", "")
@@ -480,11 +594,23 @@ def _connection_plan(config: dict[str, Any]) -> dict[str, Any]:
         for topic in topic_info.get("subTopics") or []:
             if not isinstance(topic, str):
                 continue
-            if msg_type in ("loginout", "properties") and "/commands/" not in topic and "/set/" not in topic:
+            if (
+                msg_type in ("loginout", "properties", "event")
+                and "/commands/" not in topic
+                and "/set/" not in topic
+            ):
+                topics.append(topic)
+            elif topic.endswith("/server/event"):
                 topics.append(topic)
             if device_did is None and "/properties/" in topic:
                 device_did = DeepalClient._s05_topic_did(topic)
-    if not host or not login_pub or not login_did or not properties_get or not device_did or not topics:
+    if device_did and tlv:
+        event_topic = f"$vdp/{device_did}/{device_did}/server/event"
+        if event_topic not in topics:
+            topics.append(event_topic)
+    if not host or not login_pub or not login_did or not device_did or not topics:
+        raise DeepalApiError("MQTT config did not include required topics")
+    if not tlv and not properties_get:
         raise DeepalApiError("S05 MQTT config did not include required topics")
     return {
         "host": host,

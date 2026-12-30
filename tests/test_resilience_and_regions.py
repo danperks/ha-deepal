@@ -470,15 +470,19 @@ class ResilienceCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         blank = await coordinator._async_update_data()
         self.assertFalse(str(blank["vehicle"].get("imgUrl") or "").strip())
 
+        coordinator._vehicles_fetched_at = None
         first = await coordinator._async_update_data()
         self.assertEqual(first["vehicle"]["imgUrl"], "https://cdn.example/a.png")
         for _ in range(3):
+            coordinator._vehicles_fetched_at = None
             kept = await coordinator._async_update_data()
             self.assertEqual(kept["vehicle"]["imgUrl"], "https://cdn.example/a.png")
             self.assertEqual(kept["vehicles"][0]["imgUrl"], "https://cdn.example/a.png")
 
+        coordinator._vehicles_fetched_at = None
         replaced = await coordinator._async_update_data()
         self.assertEqual(replaced["vehicle"]["imgUrl"], "https://cdn.example/b.png")
+        coordinator._vehicles_fetched_at = None
         kept_new = await coordinator._async_update_data()
         self.assertEqual(kept_new["vehicle"]["imgUrl"], "https://cdn.example/b.png")
 

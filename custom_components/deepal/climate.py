@@ -70,6 +70,8 @@ _TemperatureProperties = (
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
+    if getattr(coordinator, "vehicle_uses_sda", False):
+        return
     async_add_entities([DeepalClimate(coordinator)])
 
 
