@@ -10,7 +10,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, short_firmware_version
 from .coordinator import DeepalDataUpdateCoordinator
 
 
@@ -26,12 +26,19 @@ class DeepalEntity(CoordinatorEntity[DeepalDataUpdateCoordinator]):
 
     @property
     def device_info(self) -> DeviceInfo:
-        vehicle = self.coordinator.data.get("vehicle", {}) if self.coordinator.data else {}
+        data = self.coordinator.data or {}
+        vehicle = data.get("vehicle", {})
+        sw_version = short_firmware_version(data.get("firmware_version"))
+        if sw_version is None:
+            vota_current = ((data.get("ota_vota") or {}).get("current_version") or {}).get("version")
+            sw_version = short_firmware_version(vota_current)
         return DeviceInfo(
             identifiers={(DOMAIN, self.coordinator.vehicle_id)},
             manufacturer="Changan Deepal",
             model=vehicle.get("modelName") or vehicle.get("modelCode"),
             name=vehicle.get("carName") or vehicle.get("vin") or f"Deepal {self.coordinator.vehicle_id}",
+            sw_version=sw_version,
+            serial_number=vehicle.get("vin"),
         )
 
     @property

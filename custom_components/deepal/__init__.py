@@ -14,6 +14,7 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_CAC_TOKEN,
     CONF_CAC_USER_ID,
+    CONF_CA_TOKEN_KIND,
     CONF_CA_USER_ID,
     CONF_COUNTRY,
     CONF_CONTROL_PIN,
@@ -62,8 +63,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         control_pin=data.get(CONF_CONTROL_PIN),
         cac_token=data.get(CONF_CAC_TOKEN),
         user_id=data.get(CONF_USER_ID) or data.get(CONF_CA_USER_ID) or data.get(CONF_CAC_USER_ID),
+        ca_token_kind=data.get(CONF_CA_TOKEN_KIND),
     )
     coordinator = DeepalDataUpdateCoordinator(hass, entry, client, str(data[CONF_VEHICLE_ID]))
+    client.on_ca_token_kind = coordinator.save_ca_token_kind
+    client.on_tokens_refreshed = coordinator.save_refreshed_tokens
+    await coordinator.async_load_persisted()
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
