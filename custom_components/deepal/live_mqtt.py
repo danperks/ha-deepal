@@ -275,11 +275,9 @@ class S05LiveMqttSession:
 
     async def _fetch_material(self, *, force: bool = False) -> tuple[dict[str, Any], str]:
         if force:
-            config = await self._client._s05_mqtt_config(self._vehicle_id, force=True)
-            token = await self._client._s05_mqtt_token(force=True)
-        else:
-            config = await self._client._s05_mqtt_config(self._vehicle_id)
-            token = await self._client._s05_mqtt_token()
+            self._client._invalidate_mqtt_caches()
+        config = await self._client._s05_mqtt_config(self._vehicle_id)
+        token = await self._client._s05_mqtt_token()
         return config, token
 
     async def _bootstrap(self) -> tuple[dict[str, Any], str]:

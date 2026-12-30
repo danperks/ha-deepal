@@ -78,21 +78,27 @@
         "description": "Tune how often Home Assistant reads cached cloud data and how often it asks the vehicle for fresh data. Remote commands require the control PIN from the Deepal app. To allow vehicle location, paste the QR URL from the head unit's Privacy → Location permission screen. That URL is used once and is not saved.",
         "data": {
           "scan_interval": "Status poll interval",
+          "parked_refresh_minutes": "Parked poll interval (minutes)",
           "active_refresh_interval": "Vehicle refresh interval",
+          "low_tyre_pressure_kpa": "Low tire pressure threshold (kPa)",
           "control_pin": "Control PIN",
           "enable_commands": "Enable remote commands",
           "enable_api_logging": "Enable redacted API logging",
-          "enable_live_mqtt": "Live MQTT updates (S05)",
+          "enable_live_mqtt": "Live MQTT updates (S05/S07)",
+          "long_live_session": "Long live MQTT session",
           "qr_auth_url": "Location permission QR URL",
           "reauthenticate": "Reauthenticate now"
         },
         "data_description": {
           "scan_interval": "How often Home Assistant polls the cached cloud status. This is lightweight and does not wake or actively query the car.",
+          "parked_refresh_minutes": "Slow cloud polling interval (in minutes) used while the vehicle is parked and unplugged with live MQTT active.",
           "active_refresh_interval": "How often Home Assistant sends the signed refresh command that asks the cloud/car for newer vehicle data. Only used when remote commands are enabled.",
+          "low_tyre_pressure_kpa": "Pressure threshold in kPa below which the Low tire pressure binary sensor turns on (default 230 kPa).",
           "control_pin": "The same PIN used for remote controls in the official Deepal app. Required when remote commands are enabled.",
           "enable_commands": "Allow Home Assistant to send signed commands such as refresh, lock, climate, defrost, charging, windows, boot, seat and steering wheel heating, lights, and horn.",
           "enable_api_logging": "Write redacted Deepal API requests and responses to the Home Assistant log for troubleshooting. Tokens, PINs, signatures, keys, and account identifiers are filtered, but vehicle data may still appear. Leave disabled unless debugging.",
-          "enable_live_mqtt": "Keep one MQTT connection open for an S05 (protocol MQTT) and apply property updates as they arrive. Off by default. S07 and other non-MQTT vehicles ignore this. While the session is connected, Home Assistant does not open a second MQTT connection on each poll.",
+          "enable_live_mqtt": "Keep one MQTT connection open for an S05 (MQTT) or S07 (TLV) and apply pushed telemetry as it arrives. Off by default. E07 (SDA-MQTT) ignores this.",
+          "long_live_session": "Extend each live MQTT session from 4 minutes to 30 minutes before rolling over. Useful when diagnosing live pushes.",
           "reauthenticate": "Log in again to register a fresh command-signing key without removing the integration. Use this if remote commands fail while vehicle data still updates. Other changes in the same submission are ignored.",
           "qr_auth_url": "Paste the QR link from the car head unit (Privacy → Location permission), or the bare qrCode token. Leave blank to skip. This is not stored."
         }
@@ -175,7 +181,30 @@
       "gear_signal": {"name": "Gear signal"},
       "epb_status": {"name": "Electronic parking brake status"},
       "refresh_failure_count": {"name": "Refresh failure count"},
-      "raw_condition": {"name": "Raw condition data"}
+      "vehicle_image_url": {"name": "Vehicle image URL"},
+      "raw_condition": {"name": "Raw condition data"},
+      "charging_power": {"name": "Charging power"},
+      "battery_power": {"name": "Battery power"},
+      "battery_voltage": {"name": "Battery voltage"},
+      "cabin_fan_level": {"name": "Cabin fan level"},
+      "charging_type": {
+        "name": "Charging type",
+        "state": {
+          "none": "None",
+          "ac": "AC",
+          "dc": "DC"
+        }
+      },
+      "tire_lowest_pressure": {"name": "Lowest tire pressure"},
+      "remaining_charge_time_hhmm": {"name": "Remaining charge time (HH:MM)"},
+      "charge_finish_time": {"name": "Estimated charge finish time"},
+      "ota_status": {"name": "OTA status"},
+      "trip_mileage": {"name": "Trip mileage"},
+      "mileage_yesterday": {"name": "Mileage yesterday"},
+      "insulate_resistance": {"name": "Insulation resistance"},
+      "sunroof_position": {"name": "Sunroof position"},
+      "mqtt_data": {"name": "Raw MQTT data"},
+      "sda_data": {"name": "Raw SDA data"}
     },
     "binary_sensor": {
       "any_door_open": {"name": "Any door open"},
@@ -209,7 +238,27 @@
       "tire_left_front_warning": {"name": "Left front tire pressure warning"},
       "tire_right_front_warning": {"name": "Right front tire pressure warning"},
       "tire_left_rear_warning": {"name": "Left rear tire pressure warning"},
-      "tire_right_rear_warning": {"name": "Right rear tire pressure warning"}
+      "tire_right_rear_warning": {"name": "Right rear tire pressure warning"},
+      "any_window_open": {"name": "Any window open"},
+      "hood": {"name": "Hood open"},
+      "front_fog_lamp": {"name": "Front fog lamp on"},
+      "rear_fog_lamp": {"name": "Rear fog lamp on"},
+      "air_recirculation": {"name": "Air recirculation"},
+      "charge_flap": {"name": "Charge flap open"},
+      "key_battery_low": {"name": "Key battery low"},
+      "tire_low_pressure": {"name": "Low tire pressure"},
+      "awake": {"name": "Vehicle awake"},
+      "warning_12v_battery": {"name": "12V battery warning"},
+      "warning_tpms": {"name": "TPMS warning"},
+      "warning_brake_fluid": {"name": "Brake fluid warning"},
+      "warning_brake": {"name": "Brake warning"},
+      "warning_power_limit": {"name": "Power limit warning"},
+      "warning_power_system": {"name": "Power system warning"},
+      "warning_traction_battery_low": {"name": "Traction battery low warning"},
+      "warning_coolant_temperature": {"name": "Coolant temperature warning"},
+      "warning_airbag": {"name": "Airbag warning"},
+      "warning_abs": {"name": "ABS warning"},
+      "warning_eps": {"name": "EPS warning"}
     },
     "lock": {
       "doors": {"name": "Doors"}
@@ -244,6 +293,12 @@
     },
     "device_tracker": {
       "location": {"name": "Location"}
+    },
+    "image": {
+      "vehicle_image": {"name": "Vehicle image"}
+    },
+    "update": {
+      "firmware": {"name": "Firmware"}
     }
   }
 }

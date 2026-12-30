@@ -1814,9 +1814,15 @@ class DeepalClient:
         for attempt in range(1, attempts + 1):
             try:
                 if method.upper() == "GET":
-                    ctx = self._session.get(url, params=query, headers=headers, timeout=30)
-                else:
+                    ctx = (
+                        self._session.get(url, params=query, headers=headers, timeout=30)
+                        if query is not None
+                        else self._session.get(url, headers=headers, timeout=30)
+                    )
+                elif query is not None:
                     ctx = self._session.post(url, data=request_body, params=query, headers=headers, timeout=30)
+                else:
+                    ctx = self._session.post(url, data=request_body, headers=headers, timeout=30)
                 async with ctx as resp:
                     status = resp.status
                     resp.raise_for_status()
