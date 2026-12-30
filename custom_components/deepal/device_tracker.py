@@ -131,7 +131,7 @@ class _JumpFilter:
             at = time.time()
         if self.accepted is None:
             self._accept(fix, at, parked)
-            return self.accepted
+            return fix
         strict = self._strict(fix, parked)
         if self._plausible(fix, at, strict) or self._confirms_pending(fix, at):
             self._accept(fix, at, parked)
@@ -196,7 +196,7 @@ def filtered_fix(condition: dict[str, Any], jumps: _JumpFilter) -> tuple[float |
         if gps_text.startswith("2000-"):
             return (None, None)
         return jumps.accepted or (None, None)
-    return jumps.update((lat, lng), loc.get("gpsTime"), _is_parked(condition))
+    return jumps.update((lat, lng), loc.get("gpsTime") if isinstance(loc, dict) else None, _is_parked(condition))
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:

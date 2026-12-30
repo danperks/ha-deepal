@@ -23,7 +23,6 @@ from .api import (
     DeepalAuthError,
     DeepalClient,
     DeepalRateLimitError,
-    DeepalSessionInvalidated,
     _as_float,
     _as_int,
     _first,
@@ -540,19 +539,19 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Handle one live S07 push overlay with settle guards and precision holds."""
         self._last_live_push_at = time.monotonic()
         self._live_push_stamp += 1
-        raw = overlay.get("rawMqtt") if isinstance(overlay.get("rawMqtt"), dict) else {}
-        self._track_live_fan(raw)
+        raw = overlay.get("rawMqtt")
+        self._track_live_fan(raw if isinstance(raw, dict) else {})
 
         # Debounce cable unplug blips.
-        overlay = self._wait_to_unplug(overlay)
-        if overlay is None:
+        unplug_ready = self._wait_to_unplug(overlay)
+        if unplug_ready is None:
             return
         # Debounce transient charging starts.
-        overlay = self._wait_to_charge(overlay)
-        if overlay is None:
+        charge_ready = self._wait_to_charge(unplug_ready)
+        if charge_ready is None:
             return
 
-        self._commit_tlv_overlay(overlay)
+        self._commit_tlv_overlay(charge_ready)
 
     def _commit_tlv_overlay(self, overlay: dict[str, Any]) -> None:
         self._forget_unplugged_state(overlay)

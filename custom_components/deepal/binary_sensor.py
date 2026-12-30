@@ -519,12 +519,15 @@ def _is_phev(coordinator: DeepalDataUpdateCoordinator) -> bool:
 
 
 def _warning_description(key: str, *, phev: bool) -> DeepalBinarySensorDescription:
+    def _value(data: dict[str, Any]) -> bool | None:
+        return _warning_light(data, key, phev=phev)
+
     return DeepalBinarySensorDescription(
         key=key,
         translation_key=key,
         device_class=BinarySensorDeviceClass.PROBLEM,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data, _key=key, _phev=phev: _warning_light(data, _key, phev=_phev),
+        value_fn=_value,
     )
 
 

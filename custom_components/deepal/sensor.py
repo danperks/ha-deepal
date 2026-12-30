@@ -644,11 +644,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator: DeepalDataUpdateCoordinator = entry.runtime_data
     added_dynamic: set[str] = set()
 
-    def _new_dynamic_entities() -> list[DeepalSensor]:
+    def _new_dynamic_entities() -> list[SensorEntity]:
         data = coordinator.data or {}
         condition = _condition_from_coordinator(coordinator)
         normalize_condition_fuel(condition)
-        entities: list[DeepalSensor] = []
+        entities: list[SensorEntity] = []
         for description in SENSORS:
             if description.key not in _FUEL_SENSOR_FIELDS or description.key in added_dynamic:
                 continue

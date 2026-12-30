@@ -32,7 +32,6 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from .const import (
     AC_MAX_TEMP_C,
     AC_MIN_TEMP_C,
-    BASE_URL,
     CA_BASE_URL,
     DEFAULT_GATEWAY,
     MQTT_CONFIG_TTL,
@@ -44,14 +43,13 @@ from .const import (
 )
 from .error_codes import command_result_detail
 from .mqtt_packets import (
-    _MqttPacketReader,
     _mqtt_connect_packet,
     _mqtt_model_code,
     _mqtt_parse_publish,
     _mqtt_publish_packet,
     _mqtt_read_packet,
-    _mqtt_remaining_length,
-    _mqtt_string,
+    _mqtt_remaining_length,  # noqa: F401
+    _mqtt_string,  # noqa: F401
     _mqtt_subscribe_packet,
     _mqtt_try_parse_publish,
 )
@@ -185,10 +183,12 @@ def _is_private_signal(name: Any) -> bool:
 
 
 def _redact_topic(topic: str) -> str:
-    """Replace the device-id segment of a $vdp/<did>/... topic for logging."""
+    """Replace device-id segments of a $vdp/<did>/<did>/... topic for logging."""
     parts = str(topic).split("/")
     if len(parts) > 2 and parts[0] == "$vdp":
         parts[1] = _REDACTED
+        if len(parts) > 3 and parts[2] not in ("properties", "event", "commands", "loginout", "server"):
+            parts[2] = _REDACTED
     return "/".join(parts)
 
 
@@ -1196,7 +1196,11 @@ def _tlv_condition_overlay(params: dict[str, Any]) -> dict[str, Any]:
             "drvMileage": _as_int(params.get("remainedPowerMile")),
             "totalMileage": _as_float(params.get("totalOdometer")),
             "powerStatus": _as_int(params.get("powerStatusFeedBack")),
-            "steeringWheelHeater": {1: 0, 2: 1}.get(_as_int(params.get("steeringWheelHeating"))),
+            "steeringWheelHeater": (
+                {1: 0, 2: 1}.get(sw)
+                if (sw := _as_int(params.get("steeringWheelHeating"))) is not None
+                else None
+            ),
             "status": _live_car_status(params.get("carStatus")),
             "speed": _as_float(params.get("vehicleSpeed")),
             "soc": _percent_or_none(_as_int(_first(params, "socDsp", "soc"))),

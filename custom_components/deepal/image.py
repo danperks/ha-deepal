@@ -162,8 +162,11 @@ class DeepalVehicleImage(DeepalEntity, ImageEntity):
         if self._failed_at is not None and time.monotonic() - self._failed_at < API_IMAGE_RETRY_AFTER:
             return self._image_bytes if self._image_bytes is not None else await self._async_fallback()
         self._async_start_fetch()
+        task = self._fetch_task
+        if task is None:
+            return self._image_bytes if self._image_bytes is not None else await self._async_fallback()
         try:
-            data = await asyncio.wait_for(asyncio.shield(self._fetch_task), timeout=API_IMAGE_WAIT)
+            data = await asyncio.wait_for(asyncio.shield(task), timeout=API_IMAGE_WAIT)
         except TimeoutError:
             data = None
         if data is not None:

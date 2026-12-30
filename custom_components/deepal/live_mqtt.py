@@ -30,7 +30,6 @@ from .api import (
     DeepalRateLimitError,
     DeepalSessionInvalidated,
     _KEEPALIVE_KEYS,
-    _MqttPacketReader,
     _mqtt_connect_packet,
     _mqtt_model_code,
     _mqtt_publish_packet,
@@ -49,6 +48,7 @@ from .const import (
     MQTT_LIVE_KEEPALIVE_SECONDS,
     MQTT_LIVE_SILENCE_LIMIT,
 )
+from .mqtt_packets import _MqttPacketReader
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -260,7 +260,12 @@ class S05LiveMqttSession:
 
     async def _interruptible_sleep(self, delay: float) -> None:
         if self._sleep is not None:
-            waiter = asyncio.create_task(self._sleep(delay))
+            sleep_fn = self._sleep
+
+            async def _run_sleep() -> None:
+                await sleep_fn(delay)
+
+            waiter = asyncio.create_task(_run_sleep())
             waker = asyncio.create_task(self._wake.wait())
             _done, pending = await asyncio.wait({waiter, waker}, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
